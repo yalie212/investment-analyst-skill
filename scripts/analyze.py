@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""
+Multi-perspective investment analysis using Zo agents.
+
+Schema v2 (2026-07-03):
+- Context gatherer returns a structured JSON object (see schemas.CONTEXT_SCHEMA).
+- Each analyst receives the full context object and returns structured JSON
+  (see schemas.ANALYST_SCHEMA). No prose preambles, no web-research duplication.
+- Synthesis returns structured JSON with explicit scenarios and a risk matrix
+  (see schemas.SYNTHESIS_SCHEMA). Downstream consumers (alpha-generator) read
+  fields by dict access rather than regex-scraping.
+
+Phase 1: Fetch structured context, then run analysts sequentially with 5s gaps.
+Phase 2: Synthesize all results into a structured verdict.
+Phase 3: Save JSON with schema_version: 2 and emit stderr handoff marker.
+
+Returns ONLY JSON to stdout - all logs go to stderr.
+"""
+
+import asyncio
+import aiohttp
+import os
+import json
+import sys
+import argparse
+import random
+from pathlib import Path
+
+from schemas import (
+    SCHEMA_VERSION,
+    CONTEXT_SCHEMA,
+    ANALYST_SCHEMA,
+    SYNTHESIS_SCHEMA,
+)
+
+MODEL_NAME = os.environ.get("ZO_MODEL", "byok:8aa79914-1767-40c6-ba48-3dd32001820e")
+API_URL = "https://api.zo.computer/zo/ask"
+TOKEN = os.environ.get("ZO_CLIENT_IDENTITY_TOKEN", "")
+
+SCRIPT_DIR = Path(__file__).parent
+ANALYSTS_DIR = SCRIPT_DIR.parent / "analysts"
+ANALYSTS = {
+    "value":     {"dir": "value-analyst",     "label": "Value"},
+    "growth":    {"dir": "growth-analyst",    "label": "Growth"},
+    "macro":     {"dir": "macro-analyst",     "label": "Macro"},
+    "technical": {"dir": "technical-analyst", "label": "Technical"},
+    "risk":      {"dir": "risk-analyst",      "label": "Risk"},
+    "sentiment": {"dir": "sentiment-analyst", "label": "Sentiment"},
+    "options":   {"dir": "options-analyst",   "label": "Options"},
+}
+
+# Output location for the saved JSON. Parent processes (e.g. alpha-generator)
+# read the handoff marker from stderr to locate the result regardless of where
+# it lands.
+RESULTS_DIR = Path(os.environ.get(
+    "INVESTMENT_ANALYST_RESULTS_DIR",
+    os.environ.get(
+        "ANALYSIS_RESULTS_DIR",
+        str(SCRIPT_DIR.parent.parent / "analysis_results"),
+    ),
+))
+
+# Stable contract for parent processes.
+RESULT_PATH_MARKER = "INVESTMENT_ANALYST_RESULT_PATH="
+
+MAX_RETRIES = 3
+ANALYST_TIMEOUT = 300  # seconds per analyst
+CONTEXT_TIMEOUT = 360  # prefetch call also gathers shared_research (news, revisions, industry, bull/bear)
+SYNTHESIS_TIMEOUT = 360
+
+# --- Backoff configuration (2026-07-06) ---
+# Linear backoff on 429/503 was too aggressive and synchronized across
+# retries, causing thundering-herd against the workspace-level concurrency
+# cap (5 sessions total, shared with 18 automations). Switched to
+# exponential backoff with full jitter (AWS architecture-blog standard).
+# Reference: https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+BASE_BACKOFF_SECONDS = 2      # wait = BASE * 2^attempt, then jitter 0..wait
+MAX_BACKOFF_SECONDS = 60      # cap on the pre-jitter window
+PROBE_TIMEOUT_SECONDS = 30    # pre-flight probe timeout
+MIN_INTER_ANALYST_GAP_SECONDS = 3
+MAX_INTER_ANALYST_GAP_SECONDS = 15
+
+# --- Concurrency probe configuration ---
+# Workspace-level cap is 5 concurrent /zo/ask sessions. We probe the API with
+# a tiny ping and treat "200 but slow" vs "429" as the signal. This skill runs
+# serially (one in-flight at a time), so the probe is mostly informational —
+# it tells the operator whether OTHER automations are eating slots right now.
+WORKSPACE_CONCURRENCY_CAP = 5
+
+
+def log(msg: str):
+    print(msg, file=sys.stderr)
+
+
+def analyst_label(slug: str) -> str:
+    return ANALYSTS.get(slug, {}).get("label", slug.replace("-", " ").title())
+
+
+def load_analyst_prompt(slug: str) -> str:
+    analyst_dir = ANALYSTS.get(slug, {}).get("dir", slug)
+    path = ANALYSTS_DIR / analyst_dir / "SKILL.md"
+    if path.exists():
+        return path.read_text()
+    return f"Error: {analyst_label(slug)} analyst prompt not found"
+
+
+def load_analyst_names() -> list[str]:
+    if not ANALYSTS_DIR.exists():
+        return list(ANALYSTS)
+    return [
+        slug for slug, config in ANALYSTS.items()
+        if (ANALYSTS_DIR / config["dir"] / "SKILL.md").exists()
+    ]
+
+
+CONTEXT_PROMPT = """You are a research assistant preparing a structured briefing on {ticker}.
+
+Search the web for current data and return a JSON object matching this schema. Populate every field you can with a specific number and cite it in `sources`. Use `null` for fields you cannot confirm — do NOT guess.
+
+Priorities:
+1. Current price, YTD return, 52-week range (from Yahoo Finance or a similar source).
+2. Market cap, P/E TTM, EPS TTM. Set pe_ttm to null if the company is unprofitable (do not write "N/M" as a string).
+3. Revenue TTM, net income TTM (from the latest 10-Q/10-K).
+4. Sell-side consensus price target (average, high, low, num analysts).
+5. Recent events / catalysts in the last ~90 days (earnings, regulatory, product, M&A).
+6. A 4-6 sentence `narrative` summarizing the current state in plain English — this is what the downstream analysts will read to orient themselves.
+7. `shared_research` — prefetch the research every analyst would otherwise repeat, so it happens ONCE here instead of 7 times downstream:
+   - `news_summary`: 2-4 sentences synthesizing the last ~90 days of news flow.
+   - `analyst_activity`: recent sell-side rating / price-target revisions.
+   - `industry_context`: sector backdrop, competitive position, key peers.
+   - `bull_points` / `bear_points`: the main arguments each side makes, as reported in coverage.
+
+Every URL you cite must appear once in `sources`. Report bull/bear points as they appear in published coverage — do not inject your own view.
+
+market_cap_usd is in raw dollars (e.g. 365600000 for $365.6M, not "$365.6M"). Percentages are numbers (e.g. -19.76 for -19.76%, not "-19.76%"). Prices are numbers (2.68, not "$2.68")."""
+
+
+# --- Shared context prefix (identical across all 7 analyst calls on a ticker) ---
+# NOTE (2026-07-31): this used to be sent via the `system` field with
+# cache_control so calls 2..N would hit Anthropic's prompt cache. Isolated
+# via direct payload testing that /zo/ask silently drops the `system` field
+# entirely when called from a Claude Code session — in every shape tested
+# (content-block list, plain string, with or without cache_control). See
+# Records/Reflections/2026-07-06-reflection.md "Addendum: 2026-07-31" for the
+# repro. Now inlined into `input` instead: no cache reuse, but correct.
+ANALYST_SYSTEM = """=== TICKER: {ticker} ===
+
+A structured `context` object has already been prepared. It includes a `shared_research` block (news summary, recent sell-side revisions, industry/competitive context, and the bull/bear points from published coverage) that was fetched ONCE for every analyst. **Use it directly.** Do NOT re-fetch price, P/E, market cap, 52-week range, recent news flow, analyst revisions, or industry backdrop — that research is already in front of you.
+
+Only spend web-search budget on data unique to your role that is NOT already in context — e.g. live option chain / IV for Options, chart levels / RSI / volume for Technical, insider filings for Sentiment, balance-sheet detail for Risk. If the answer is already in `shared_research`, reason from it instead of searching again.
+
+CONTEXT:
+```json
+{context_json}
+```
+
+Response schema (every analyst returns this shape):
+
+- `conviction`: High / Medium / Low with a specific reason.
+- `position_pct`: your suggested position size as % of a diversified portfolio (0-100), or null if your role does not set sizing.
+- `key_metrics`: your role's most important quantitative fields (see your SKILL.md for what to include). Use numbers, not prose.
+- `strengths`: 2-5 items. Each is a specific data point (%, price, ratio) + why it matters — one to two sentences.
+- `concerns`: 2-5 items, same format.
+- `bottom_line`: one-sentence conclusion.
+
+Focus on your unique angle. Do not restate context you were given."""
+
+
+# --- Per-analyst input (varies each call; not cached) ---
+ANALYST_INPUT = """You are a {analyst_name} analyst.
+{extra_fields}
+--- YOUR ROLE INSTRUCTIONS ---
+
+{role_prompt}"""
+
+
+# --- Synthesis context prefix (see ANALYST_SYSTEM note above: inlined into `input`, not `system`) ---
+SYNTHESIS_SYSTEM = """You are a chief investment officer synthesizing analyst perspectives on {ticker} into a structured final recommendation.
+
+CONTEXT:
+```json
+{context_json}
+```"""
+
+
+SYNTHESIS_INPUT = """You are synthesizing {num_analysts} analyst perspectives on {ticker}.
+
+ANALYST OUTPUTS (structured JSON, one per analyst):
+```json
+{analyst_json}
+```
+
+Return a JSON object matching the synthesis schema. Key points:
+
+1. **Weight the analysts correctly.**
+   - **Thesis-driving** (Value, Growth, Macro): they set the buy/sell/hold verdict.
+   - **Tactical** (Technical, Risk, Sentiment, Options): they modulate sizing, timing, and structure — they do NOT drive the verdict alone.
+   - Do NOT let bullish sentiment justify a BUY when Value/Growth/Macro are weak.
+   - If sentiment is euphoric and positioning is crowded, reduce sizing even if the thesis is intact.
+
+2. **Scenarios must sum to ~100%.** Use the analysts' bull/bear/base ranges to set price targets. Set killer.probability_pct to 5-15 for most names.
+
+3. **probability_weighted_target** = sum(scenario.prob_pct * scenario.price_target) / 100. Compute it; do not round to a round number.
+
+4. **conviction_distribution**: count the analysts' conviction fields exactly. Numbers must sum to {num_analysts}.
+
+5. **disagreements**: 0-4 items. Flag material analyst disagreements (e.g. "Value calls SELL, Sentiment calls contrarian ADD"). Empty array if consensus.
+
+6. **risks**: 3-5 items with probability x impact x severity.
+
+7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Empty array if the thesis is a full exit or the Options analyst didn't run.
+
+8. **catalysts**: short/medium/long-term drivers derived from the analysts' key catalysts.
+
+Be numerate. Every price target and probability is a number, not a string."""
+
+
+async def probe_concurrency(session: aiohttp.ClientSession) -> dict:
+    """Pre-flight probe to detect workspace-level 429 contention.
+
+    Fires a tiny /zo/ask ping and reports:
+      - free_slots_estimate: 5 - (concurrent_429s observed in a 2-shot probe)
+      - recommended_pacing: "fast" (0 backoff), "normal" (5s gap), "slow" (15s gap)
+      - should_wait_seconds: if probe itself was rate-limited, how long to back off
+
+    The probe is best-effort; a probe failure NEVER blocks the main run, it
+    just emits a warning. Skill execution remains serial regardless.
+    """
+    ping_payload = {
+        "input": "Respond with the single word: ready",
+        "model_name": MODEL_NAME,
+    }
+    headers = {"authorization": TOKEN, "content-type": "application/json"}
+    rate_limited_count = 0
+    latency_ms = None
+    try:
+        async with session.post(
+            API_URL,
+            headers=headers,
+            json=ping_payload,
+            timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_SECONDS),
+        ) as resp:
+            latency_ms = (resp.headers.get("x-response-time-ms"))
+            if resp.status == 429:
+                rate_limited_count = 1
+            elif resp.status == 200:
+                pass
+            else:
+                # Unexpected status (5xx, auth, etc.) — don't trust the probe.
+                return {
+                    "free_slots_estimate": "unknown",
+                    "recommended_pacing": "normal",
+                    "should_wait_seconds": 0,
+                    "note": f"probe got HTTP {resp.status}",
+                }
+    except (asyncio.TimeoutError, Exception) as e:
+        return {
+            "free_slots_estimate": "unknown",
+            "recommended_pacing": "normal",
+            "should_wait_seconds": 0,
+            "note": f"probe exception: {type(e).__name__}",
+        }
+
+    # Second ping 250ms later to sample the window more aggressively.
+    await asyncio.sleep(0.25)
+    try:
+        async with session.post(
+            API_URL,
+            headers=headers,
+            json=ping_payload,
+            timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_SECONDS),
+        ) as resp:
+            if resp.status == 429:
+                rate_limited_count += 1
+    except Exception:
+        pass
+
+    # 0/2 rate-limited → clean. 1/2 → mild contention. 2/2 → heavy.
+    if rate_limited_count == 0:
+        return {
+            "free_slots_estimate": WORKSPACE_CONCURRENCY_CAP,
+            "recommended_pacing": "fast",
+            "should_wait_seconds": 0,
+            "probe_429s": 0,
+        }
+    if rate_limited_count == 1:
+        return {
+            "free_slots_estimate": max(WORKSPACE_CONCURRENCY_CAP - 2, 1),
+            "recommended_pacing": "normal",
+            "should_wait_seconds": 5,
+            "probe_429s": 1,
+        }
+    return {
+        "free_slots_estimate": 1,
+        "recommended_pacing": "slow",
+        "should_wait_seconds": 15,
+        "probe_429s": 2,
+    }
+
+
+async def call_api(
+    session: aiohttp.ClientSession,
+    payload: dict,
+    timeout: int = 180,
+) -> dict | None:
+    """POST to /zo/ask with exponential backoff and full jitter on 429/503.
+
+    Backoff schedule (after 429/503):
+        attempt 0: 0..2s   (jitter 0..BASE * 2^0 = 0..2)
+        attempt 1: 0..4s   (jitter 0..BASE * 2^1 = 0..4)
+        attempt 2: 0..8s   (jitter 0..BASE * 2^2 = 0..8)
+    Capped at MAX_BACKOFF_SECONDS (60s) on the pre-jitter window.
+
+    Full jitter means the actual wait is uniform(0, cap). This de-synchronizes
+    concurrent callers so they don't all retry at the same instant. See the
+    AWS Architecture Blog post on exponential backoff and jitter for the
+    reasoning (the "Equal Jitter" / "Full Jitter" trade-off curves).
+    """
+    headers = {
+        "authorization": TOKEN,
+        "content-type": "application/json",
+    }
+    for attempt in range(MAX_RETRIES):
+        try:
+            async with session.post(
+                API_URL,
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                elif resp.status in (429, 503):
+                    cap = min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_BACKOFF_SECONDS)
+                    wait = random.uniform(0, cap)
+                    log(
+                        f"  Rate limited (HTTP {resp.status}) attempt {attempt+1}/{MAX_RETRIES}; "
+                        f"backoff cap={cap:.1f}s, jittered wait={wait:.2f}s"
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    text = await resp.text()
+                    log(f"  HTTP {resp.status}: {text[:200]}")
+                    if attempt == MAX_RETRIES - 1:
+                        return None
+        except asyncio.TimeoutError:
+            log(f"  Timeout on attempt {attempt+1}/{MAX_RETRIES}")
+            if attempt == MAX_RETRIES - 1:
+                return None
+        except Exception as e:
+            log(f"  Error: {e}")
+            if attempt == MAX_RETRIES - 1:
+                return None
+            await asyncio.sleep(2)
+    return None
+
+
+def context_for_prompt(context: dict, max_events: int = 15) -> str:
+    """Compact, prompt-facing serialization of the context object.
+
+    Applied to the copy inlined into the 7 analyst prompts + synthesis — NOT
+    the on-disk copy, which stays full and indented for downstream consumers.
+
+    - Drops top-level `sources[]`: those citations back the headline numbers
+      analysts are told not to re-fetch, so they are dead weight in a reasoning
+      prompt. Analysts cite their own URLs in their own `sources[]`.
+    - Trims `recent_events[]` to the most recent `max_events` so the payload is
+      bounded without an unsafe byte-slice that could cut mid-JSON.
+    - No indentation, tight separators, `ensure_ascii=False` (keeps CJK company
+      names as-is instead of \\uXXXX). ~25-35% fewer tokens than indent=2.
+    """
+    if not context:
+        return "{}"
+    trimmed = {k: v for k, v in context.items() if k != "sources"}
+    events = trimmed.get("recent_events")
+    if isinstance(events, list) and len(events) > max_events:
+        trimmed["recent_events"] = events[:max_events]
+    return json.dumps(trimmed, separators=(",", ":"), ensure_ascii=False)
+
+
+def perspectives_for_prompt(perspectives: dict) -> str:
+    """Compact, prompt-facing serialization of the analyst outputs for synthesis.
+
+    Applied to the copy inlined into the synthesis prompt — NOT the on-disk
+    copy, which stays full for downstream consumers.
+
+    Strips each analyst's `sources[]`: the CIO forms a verdict from the
+    analysts' reasoning (conviction, strengths, concerns, key_metrics,
+    options_strategies), not by re-reading their citations. Error placeholders
+    are passed through unchanged so the CIO still sees which analysts failed.
+    No indent, tight separators, `ensure_ascii=False`. Replaces the old
+    `json.dumps(..., indent=2)[:20000]` byte-slice that could cut mid-JSON.
+    """
+    slimmed = {}
+    for name, p in perspectives.items():
+        if isinstance(p, dict):
+            slimmed[name] = {k: v for k, v in p.items() if k != "sources"}
+        else:
+            slimmed[name] = p
+    return json.dumps(slimmed, separators=(",", ":"), ensure_ascii=False)
+
+
+def _extract_structured(result: dict | None) -> dict | None:
+    """Zo /zo/ask returns {"output": ...} where output is a dict if
+    output_format was requested."""
+    if not result:
+        return None
+    out = result.get("output")
+    if isinstance(out, dict):
+        return out
+    if isinstance(out, str):
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            log(f"  Warning: output was a string but not valid JSON ({len(out)} chars).")
+    return None
+
+
+async def fetch_context(
+    session: aiohttp.ClientSession,
+    ticker: str,
+    model: str,
+) -> dict:
+    """Return a structured context dict, or an empty dict + logged warning."""
+    log(f"[Context] Fetching structured briefing for {ticker}...")
+    payload = {
+        "input": CONTEXT_PROMPT.format(ticker=ticker),
+        "model_name": model,
+        "output_format": CONTEXT_SCHEMA,
+    }
+    result = await call_api(session, payload, timeout=CONTEXT_TIMEOUT)
+    context = _extract_structured(result)
+    if context is None:
+        log("[Context] Failed to parse structured context; downstream analysts will get an empty object.")
+        return {}
+    log(f"[Context] Done. price={context.get('price')} "
+        f"ytd={context.get('ytd_return_pct')} "
+        f"events={len(context.get('recent_events') or [])}")
+    return context
+
+
+async def run_analyst(
+    session: aiohttp.ClientSession,
+    ticker: str,
+    slug: str,
+    context: dict,
+    model: str,
+) -> dict:
+    """Return a structured analyst dict, or an error placeholder."""
+    name = analyst_label(slug)
+    log(f"[{name}] Starting analysis of {ticker}...")
+
+    role_prompt = load_analyst_prompt(slug)
+    if role_prompt.startswith("Error:"):
+        log(f"[{name}] {role_prompt}")
+        return {"error": role_prompt}
+
+    if slug == "options":
+        extra = ("\nAdditional field for your role:\n- `options_strategies`: 3-5 concrete vanilla or spread structures. "
+                 "Each has name, structure, premium, when_to_use, risk_warning.\n")
+    elif slug == "risk":
+        extra = "\nAdditional field for your role:\n- `hedging_ideas`: 2-3 specific hedges (instrument or structure).\n"
+    else:
+        extra = ""
+
+    system_text = ANALYST_SYSTEM.format(
+        ticker=ticker,
+        context_json=context_for_prompt(context),
+    )
+    input_text = ANALYST_INPUT.format(
+        analyst_name=name,
+        extra_fields=extra,
+        role_prompt=role_prompt,
+    )
+
+    payload = {
+        "input": f"{system_text}\n\n{input_text}",
+        "model_name": model,
+        "output_format": ANALYST_SCHEMA,
+    }
+    result = await call_api(session, payload, timeout=ANALYST_TIMEOUT)
+    analyst_out = _extract_structured(result)
+    if analyst_out is None:
+        log(f"[{name}] Failed after {MAX_RETRIES} attempts.")
+        return {"error": f"Analysis unavailable after {MAX_RETRIES} retries."}
+
+    log(f"[{name}] Done. conviction={analyst_out.get('conviction')} "
+        f"strengths={len(analyst_out.get('strengths') or [])} "
+        f"concerns={len(analyst_out.get('concerns') or [])}")
+    return analyst_out
+
+
+async def synthesize(
+    session: aiohttp.ClientSession,
+    ticker: str,
+    context: dict,
+    perspectives: dict,
+    model: str,
+) -> dict:
+    """Return a structured synthesis dict."""
+    num_analysts = len([p for p in perspectives.values()
+                        if isinstance(p, dict) and "error" not in p])
+    log(f"[Synthesis] Combining {num_analysts} perspectives...")
+    system_text = SYNTHESIS_SYSTEM.format(
+        ticker=ticker,
+        context_json=context_for_prompt(context),
+    )
+    input_text = SYNTHESIS_INPUT.format(
+        ticker=ticker,
+        num_analysts=num_analysts,
+        analyst_json=perspectives_for_prompt(perspectives),
+    )
+    payload = {
+        "input": f"{system_text}\n\n{input_text}",
+        "model_name": model,
+        "output_format": SYNTHESIS_SCHEMA,
+    }
+    result = await call_api(session, payload, timeout=SYNTHESIS_TIMEOUT)
+    synth = _extract_structured(result)
+    if synth is None:
+        log("[Synthesis] Failed to produce structured synthesis.")
+        return {"error": "Synthesis unavailable."}
+    log(f"[Synthesis] Done. verdict={synth.get('verdict')} confidence={synth.get('confidence')}")
+    return synth
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Multi-perspective investment analysis (schema v2)")
+    parser.add_argument("ticker", nargs="?", default="NVDA")
+    parser.add_argument("-p", "--perspective", choices=list(ANALYSTS),
+                        type=str.lower, help="Run single analyst only")
+    parser.add_argument("--email", "-e", type=str, default=None,
+                        help="Send report to this email. Defaults to user default.")
+    parser.add_argument("--model", "-m", type=str, default=None,
+                        help="AI model to use (overrides ZO_MODEL env var).")
+    parser.add_argument("--no-email", action="store_true",
+                        help="Suppress email delivery. Does NOT affect the JSON write "
+                             "or the stderr handoff marker.")
+    args = parser.parse_args()
+    ticker = args.ticker.upper()
+
+    effective_model = args.model if args.model else MODEL_NAME
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    available_analysts = load_analyst_names()
+    log(f"[Setup] Found analysts: {[analyst_label(s) for s in available_analysts]}")
+    log(f"[Setup] Model: {effective_model}")
+
+    if args.perspective:
+        requested = args.perspective
+        if requested in available_analysts:
+            available_analysts = [requested]
+            log(f"[Setup] Single-perspective mode: running only {analyst_label(requested)}")
+        else:
+            print(json.dumps({"error": f"Perspective '{requested}' not available"}))
+            sys.exit(1)
+
+    if not TOKEN:
+        print(json.dumps({"error": "ZO_CLIENT_IDENTITY_TOKEN not set"}))
+        sys.exit(1)
+
+    async with aiohttp.ClientSession() as session:
+        # --- Pre-flight concurrency probe (best-effort) ---
+        # Two tiny /zo/ask pings to sample 429 contention. Skill execution is
+        # always serial, so this probe ONLY informs the inter-call pacing and
+        # does not change the parallelism model. Probe failure is non-fatal.
+        try:
+            probe = await probe_concurrency(session)
+            log(
+                f"[Probe] workspace_concurrency_cap={WORKSPACE_CONCURRENCY_CAP} "
+                f"free_slots_estimate={probe.get('free_slots_estimate')} "
+                f"recommended_pacing={probe.get('recommended_pacing')} "
+                f"should_wait_seconds={probe.get('should_wait_seconds')} "
+                f"note={probe.get('note', 'ok')}"
+            )
+        except Exception as e:
+            log(f"[Probe] Unexpected error (non-fatal): {e}")
+            probe = {"recommended_pacing": "normal", "should_wait_seconds": 0}
+
+        if probe.get("should_wait_seconds", 0) > 0:
+            log(f"[Probe] Backing off {probe['should_wait_seconds']}s before starting analysts...")
+            await asyncio.sleep(probe["should_wait_seconds"])
+
+        # Map pacing recommendation to inter-analyst gap. Probe only suggests;
+        # MIN/MAX clamps keep us inside known-safe bounds.
+        pacing = probe.get("recommended_pacing", "normal")
+        if pacing == "fast":
+            inter_gap = MIN_INTER_ANALYST_GAP_SECONDS
+        elif pacing == "slow":
+            inter_gap = MAX_INTER_ANALYST_GAP_SECONDS
+        else:
+            inter_gap = 5  # historical default; matches MIN+offset
+        log(f"[Pacing] Inter-analyst gap = {inter_gap}s (pacing={pacing})")
+
+        log(f"[Phase 1] Structured context + {len(available_analysts)} analyst(s) for {ticker}")
+
+        context = await fetch_context(session, ticker, effective_model)
+
+        perspectives: dict = {}
+        for i, slug in enumerate(available_analysts):
+            log(f"[Phase 1] Running {analyst_label(slug)} analyst...")
+            perspectives[analyst_label(slug)] = await run_analyst(
+                session, ticker, slug, context, effective_model,
+            )
+            if i < len(available_analysts) - 1:
+                await asyncio.sleep(inter_gap)
+
+        errors = [k for k, v in perspectives.items()
+                  if isinstance(v, dict) and "error" in v]
+        log(f"[Phase 1] Complete. {len(perspectives)} perspectives, {len(errors)} errors.")
+
+        if args.perspective:
+            output = {
+                "schema_version": SCHEMA_VERSION,
+                "ticker": ticker,
+                "context": context,
+                "perspective": analyst_label(args.perspective),
+                "analysis": perspectives.get(analyst_label(args.perspective), {}),
+            }
+            if args.email:
+                output["_email_to"] = args.email
+            out_path = RESULTS_DIR / f"{ticker}_analysis.json"
+            try:
+                out_path.write_text(json.dumps(output, indent=2))
+                log(f"[Phase 3] Saved to {out_path}")
+            except OSError as e:
+                log(f"[Phase 3] WARN: failed to write {out_path}: {e}")
+            log(f"{RESULT_PATH_MARKER}{out_path}")
+            print(json.dumps(output, indent=2))
+            return
+
+        log(f"[Phase 2] Synthesizing verdict...")
+        synthesis = await synthesize(session, ticker, context, perspectives, effective_model)
+
+        output = {
+            "schema_version": SCHEMA_VERSION,
+            "ticker": ticker,
+            "context": context,
+            "perspectives": perspectives,
+            "synthesis": synthesis,
+        }
+        if args.email:
+            output["_email_to"] = args.email
+
+        out_path = RESULTS_DIR / f"{ticker}_analysis.json"
+        try:
+            out_path.write_text(json.dumps(output, indent=2))
+        except OSError as e:
+            log(f"[Phase 3] WARN: failed to write {out_path}: {e}")
+        else:
+            log(f"[Phase 3] Saved to {out_path}")
+        log(f"{RESULT_PATH_MARKER}{out_path}")
+
+        print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

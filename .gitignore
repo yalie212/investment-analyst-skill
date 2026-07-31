@@ -1,0 +1,5 @@
+AGENTS.md
+analysis_results/
+results/
+__pycache__/
+*.pyc

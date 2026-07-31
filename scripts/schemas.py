@@ -1,0 +1,364 @@
+"""
+JSON schemas for investment-analyst structured outputs (v2).
+
+Design principles:
+- Context is a machine-parseable object, not prose. Every headline number the
+  analysts and the mapper need lives at a stable key. If a field is unknown,
+  the value is null (not omitted, not "N/M", not a string).
+- Each analyst returns a common shape: conviction, key_metrics{}, strengths[],
+  concerns[], bottom_line. Role-specific data (Value's fair-value, Options'
+  strategies, Risk's hedges) goes under key_metrics or in an analyst-specific
+  optional field.
+- Synthesis returns explicit scenarios (base/bear/bull/killer) with probability
+  and price target, an explicit risk matrix, and a structured action block.
+  The mapper reads these directly — no regex.
+
+Bumping SCHEMA_VERSION invalidates the alpha-generator mapper's v2 fast-path.
+Coordinate the bump with Skills/alpha-generator/scripts/analysis_mapper.py.
+"""
+
+SCHEMA_VERSION = 2
+
+CONTEXT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "as_of": {
+            "type": "string",
+            "description": "YYYY-MM-DD date the quote and financials are current as of.",
+        },
+        "price": {
+            "type": "number",
+            "description": "Last close in USD (or CNY for A-shares). Omit this field entirely if unknown.",
+        },
+        "currency": {
+            "type": "string",
+            "description": "3-letter currency code, e.g. USD, HKD, CNY.",
+        },
+        "ytd_return_pct": {
+            "type": "number",
+            "description": "Year-to-date total return in percent. Negative for losses. Omit if unknown.",
+        },
+        "pe_ttm": {
+            "type": "number",
+            "description": "Trailing 12-month P/E. Omit if net losses (N/M) or unknown.",
+        },
+        "market_cap_usd": {
+            "type": "number",
+            "description": "Market cap in raw USD (e.g. 365600000 for $365.6M). Omit if unknown.",
+        },
+        "week52_low": {"type": "number", "description": "Omit if unknown."},
+        "week52_high": {"type": "number", "description": "Omit if unknown."},
+        "eps_ttm": {"type": "number", "description": "Omit if unknown."},
+        "revenue_ttm_usd": {"type": "number", "description": "Omit if unknown."},
+        "net_income_ttm_usd": {"type": "number", "description": "Omit if unknown."},
+        "beta_5y": {"type": "number", "description": "Omit if unknown."},
+        "avg_daily_volume": {"type": "number", "description": "Omit if unknown."},
+        "dividend_yield_pct": {"type": "number", "description": "Omit if unknown."},
+        "recent_events": {
+            "type": "array",
+            "description": "Material catalysts / news items in the last ~90 days.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string"},
+                    "headline": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": ["date", "headline"],
+            },
+        },
+        "analyst_consensus": {
+            "type": "object",
+            "description": "Sell-side consensus, if available. Omit any field, or the whole object, if unavailable.",
+            "properties": {
+                "avg_price_target": {"type": "number"},
+                "high_price_target": {"type": "number"},
+                "low_price_target": {"type": "number"},
+                "rating": {
+                    "type": "string",
+                    "description": "e.g. Strong Buy, Buy, Hold, Sell. Omit if unavailable.",
+                },
+                "num_analysts": {"type": "number", "description": "Omit if unavailable."},
+            },
+            "required": [],
+        },
+        "shared_research": {
+            "type": "object",
+            "description": "Research prefetched ONCE and reused by every analyst so "
+                           "they don't each re-search the same ground. Populate from the web.",
+            "properties": {
+                "news_summary": {
+                    "type": "string",
+                    "description": "2-4 sentence synthesis of the last ~90 days of news flow "
+                                   "and what drove the stock.",
+                },
+                "analyst_activity": {
+                    "type": "string",
+                    "description": "Recent sell-side rating / price-target revisions and notable "
+                                   "calls. Omit if none found.",
+                },
+                "industry_context": {
+                    "type": "string",
+                    "description": "Sector backdrop, competitive position, and key peers relevant "
+                                   "to the thesis. Omit if not applicable.",
+                },
+                "bull_points": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Bull arguments as they appear in published coverage — not your "
+                                   "own opinion. Each item is one specific point.",
+                },
+                "bear_points": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Bear arguments as they appear in published coverage — not your "
+                                   "own opinion. Each item is one specific point.",
+                },
+            },
+            "required": [],
+        },
+        "sources": {
+            "type": "array",
+            "description": "Citations for the numbers above.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": ["url"],
+            },
+        },
+        "narrative": {
+            "type": "string",
+            "description": "One short paragraph (~4-6 sentences) summarizing the "
+                           "asset's current state in plain English. This is what "
+                           "downstream analysts read to orient themselves.",
+        },
+    },
+    "required": ["as_of", "narrative", "sources"],
+}
+
+
+# Common analyst output shape. Role-specific data goes under key_metrics.
+ANALYST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "conviction": {
+            "type": "string",
+            "enum": ["High", "Medium", "Low"],
+            "description": "Overall confidence in your take on this asset.",
+        },
+        "position_pct": {
+            "type": "number",
+            "description": "Recommended position size as % of portfolio (0-100). "
+                           "Omit this field entirely if your role doesn't set sizing.",
+        },
+        "key_metrics": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": True,
+            "required": [],
+            "description": "Role-specific quantitative fields. Examples: Value -> "
+                           "{fair_value, margin_of_safety_pct}; Technical -> "
+                           "{trend, rsi14, entry_zone}; Sentiment -> {sentiment_read, "
+                           "positioning, short_interest_pct}; Options -> {iv_rank, "
+                           "options_sentiment}; Risk -> {risk_rating}. "
+                           "Include the numbers your role would defend to a CIO.",
+        },
+        "strengths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 2,
+            "maxItems": 5,
+            "description": "Positive factors. Each item ~1-2 sentences with a "
+                           "specific data point (%, price, ratio, date).",
+        },
+        "concerns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 2,
+            "maxItems": 5,
+            "description": "Negative factors. Each item ~1-2 sentences with a "
+                           "specific data point (%, price, ratio, date).",
+        },
+        "bottom_line": {
+            "type": "string",
+            "description": "One-sentence conclusion.",
+        },
+        "options_strategies": {
+            "type": "array",
+            "description": "Options analyst only. 3-5 concrete vanilla or spread "
+                           "strategies. Skip for non-options analysts.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "structure": {
+                        "type": "string",
+                        "description": "Strikes, expiry, direction (e.g. 'Sell Jul-17 $3 put / buy Jul-17 $2.50 put').",
+                    },
+                    "premium": {
+                        "type": "string",
+                        "description": "Approximate credit received or debit paid, "
+                                       "e.g. '~$0.25 credit'.",
+                    },
+                    "when_to_use": {"type": "string"},
+                    "risk_warning": {"type": "string"},
+                },
+                "required": ["name", "structure", "when_to_use"],
+            },
+        },
+        "hedging_ideas": {
+            "type": "array",
+            "description": "Risk analyst only. Specific instruments or structures.",
+            "items": {"type": "string"},
+        },
+        "sources": {
+            "type": "array",
+            "description": "URLs backing your key data points.",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["conviction", "key_metrics", "strengths", "concerns", "bottom_line"],
+}
+
+
+# Inline scenario schema (used for base/bear/bull/killer).
+_SCENARIO_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "probability_pct": {
+            "type": "number",
+            "description": "Probability in percent, 0-100.",
+        },
+        "price_target": {
+            "type": "number",
+            "description": "12-month price target in the asset's currency.",
+        },
+        "thesis": {
+            "type": "string",
+            "description": "One-sentence description of the scenario assumptions.",
+        },
+    },
+    "required": ["probability_pct", "price_target", "thesis"],
+}
+
+SYNTHESIS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {
+            "type": "string",
+            "enum": ["STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL"],
+        },
+        "confidence": {
+            "type": "string",
+            "enum": ["High", "Medium", "Low"],
+        },
+        "one_line_summary": {"type": "string"},
+        "bull_case": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 2,
+            "maxItems": 5,
+            "description": "Strongest bullish arguments across all analysts.",
+        },
+        "bear_case": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 2,
+            "maxItems": 5,
+            "description": "Strongest bearish arguments across all analysts.",
+        },
+        "scenarios": {
+            "type": "object",
+            "properties": {
+                "base": _SCENARIO_SCHEMA,
+                "bear": _SCENARIO_SCHEMA,
+                "bull": _SCENARIO_SCHEMA,
+                "killer": _SCENARIO_SCHEMA,
+            },
+            "required": ["base", "bear", "bull", "killer"],
+            "description": "Probabilities should approximately sum to 100.",
+        },
+        "probability_weighted_target": {
+            "type": "number",
+            "description": "sum(prob_i * price_target_i) / 100. Omit this field entirely if any target is unknown.",
+        },
+        "conviction_distribution": {
+            "type": "object",
+            "description": "Count of analysts at each conviction level.",
+            "properties": {
+                "High": {"type": "number"},
+                "Medium": {"type": "number"},
+                "Low": {"type": "number"},
+            },
+            "required": ["High", "Medium", "Low"],
+        },
+        "disagreements": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Points where analysts materially disagreed. Empty array if consensus.",
+        },
+        "risks": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "risk": {"type": "string"},
+                    "probability": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                    "impact": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                    "severity": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                },
+                "required": ["risk", "probability", "impact", "severity"],
+            },
+        },
+        "action": {
+            "type": "object",
+            "properties": {
+                "position_size_pct": {
+                    "type": "number",
+                    "description": "Recommended position size as % of portfolio (0-100). Omit if unknown.",
+                },
+                "entry": {"type": "string", "description": "Entry strategy in plain English."},
+                "stop_loss": {"type": "string"},
+                "time_horizon": {"type": "string", "description": "e.g. '6-12 months'."},
+                "key_metric_to_watch": {
+                    "type": "string",
+                    "description": "The single most important upcoming catalyst or data point.",
+                },
+            },
+            "required": ["entry", "time_horizon", "key_metric_to_watch"],
+        },
+        "options_overlay": {
+            "type": "array",
+            "description": "1-2 concrete options strategies picked from the Options "
+                           "analyst's menu that match this thesis. Empty array if none.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "strategy": {"type": "string"},
+                    "structure": {"type": "string"},
+                    "when_to_use": {"type": "string"},
+                    "risk_warning": {"type": "string"},
+                },
+                "required": ["strategy", "structure", "when_to_use"],
+            },
+        },
+        "catalysts": {
+            "type": "object",
+            "properties": {
+                "short_term": {"type": "string", "description": "0-3 months."},
+                "medium_term": {"type": "string", "description": "3-12 months."},
+                "long_term": {"type": "string", "description": "1+ years."},
+            },
+            "required": ["short_term", "medium_term", "long_term"],
+        },
+    },
+    "required": [
+        "verdict", "confidence", "one_line_summary",
+        "bull_case", "bear_case", "scenarios", "risks", "action",
+    ],
+}
