@@ -12,7 +12,9 @@ Schema v2 (2026-07-03):
 
 Phase 1: Fetch structured context, then run analysts sequentially with 5s gaps.
 Phase 2: Synthesize all results into a structured verdict.
-Phase 3: Save JSON with schema_version: 2 and emit stderr handoff marker.
+Phase 2b: Validate synthesis.risks (numeric fields + basis); retry the CIO call
+          once with the errors if invalid; derive buckets and expected loss.
+Phase 3: Save JSON with schema_version: 3 and emit stderr handoff marker.
 
 Returns ONLY JSON to stdout - all logs go to stderr.
 """
@@ -31,6 +33,9 @@ from schemas import (
     CONTEXT_SCHEMA,
     ANALYST_SCHEMA,
     SYNTHESIS_SCHEMA,
+    RISK_PROBABILITY_BUCKETS,
+    RISK_IMPACT_BUCKETS,
+    RISK_SEVERITY_BUCKETS,
 )
 
 MODEL_NAME = os.environ.get("ZO_MODEL", "byok:8aa79914-1767-40c6-ba48-3dd32001820e")
@@ -208,7 +213,11 @@ Return a JSON object matching the synthesis schema. Key points:
 
 5. **disagreements**: 0-4 items. Flag material analyst disagreements (e.g. "Value calls SELL, Sentiment calls contrarian ADD"). Empty array if consensus.
 
-6. **risks**: 3-5 items with probability x impact x severity.
+6. **risks**: 3-5 items, each with numbers, not Low/Medium/High labels:
+   - `probability_pct`: chance it happens within the time horizon (0-100).
+   - `impact_pct`: the drawdown to equity value if it happens, as a NEGATIVE percent (-18 means the stock falls 18%).
+   - `impact_basis`: the arithmetic behind impact_pct, with the numbers shown (dilution %, EBITDA hit x multiple, lost revenue x margin x P/E, comparable precedent drawdown). A qualitative sentence is rejected.
+   Use the Risk analyst's numbers and the context's market cap and multiples. Do not emit probability/impact/severity buckets or expected loss; the pipeline computes them.
 
 7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Put strikes, expiry, premium, max loss, and breakeven in `structure`; copy `risk_warning` verbatim (never empty). Empty array if the thesis is a full exit or the Options analyst didn't run.
 
@@ -418,6 +427,80 @@ def _extract_structured(result: dict | None) -> dict | None:
     return None
 
 
+def _bucket(value: float, thresholds) -> str:
+    for floor, label in thresholds:
+        if value >= floor:
+            return label
+    return thresholds[-1][1]
+
+
+def validate_risks(synth: dict) -> tuple[list[dict], list[str]]:
+    """Check synthesis.risks against the v3 numeric contract.
+
+    Returns (normalized_valid_risks, errors). Each valid risk gains the derived
+    `probability`, `impact`, `severity` buckets and `expected_loss_pct`, so
+    consumers that read the v2 bucket fields keep working. Positive impact_pct
+    values are flipped to negative; everything else that is off-contract is an
+    error and the item is dropped.
+    """
+    risks = synth.get("risks")
+    if not isinstance(risks, list) or not risks:
+        return [], ["`risks` is missing or empty; return 3-5 risk objects."]
+
+    valid: list[dict] = []
+    errors: list[str] = []
+    for i, r in enumerate(risks, 1):
+        if not isinstance(r, dict):
+            errors.append(f"risks[{i}] is not an object.")
+            continue
+        name = str(r.get("risk") or "").strip()
+        label = f"risks[{i}] ({name[:40] or 'unnamed'})"
+        item_errors = []
+        if not name:
+            item_errors.append(f"{label}: `risk` is empty.")
+
+        prob = r.get("probability_pct")
+        if isinstance(prob, bool) or not isinstance(prob, (int, float)):
+            item_errors.append(f"{label}: `probability_pct` must be a number 0-100, got {prob!r}.")
+        elif not 0 < prob <= 100:
+            item_errors.append(f"{label}: `probability_pct` {prob} is outside (0, 100].")
+
+        impact = r.get("impact_pct")
+        if isinstance(impact, bool) or not isinstance(impact, (int, float)):
+            item_errors.append(f"{label}: `impact_pct` must be a negative number (-100 to -1), got {impact!r}.")
+        elif not 1 <= abs(impact) <= 100:
+            item_errors.append(f"{label}: `impact_pct` {impact} must be between -100 and -1.")
+
+        basis = str(r.get("impact_basis") or "").strip()
+        if len(basis) < 15 or not any(ch.isdigit() for ch in basis):
+            item_errors.append(
+                f"{label}: `impact_basis` must show the arithmetic with numbers, got {basis!r}."
+            )
+
+        if item_errors:
+            errors.extend(item_errors)
+            continue
+
+        impact = -abs(float(impact))
+        prob = float(prob)
+        expected_loss = round(prob * impact / 100, 2)
+        valid.append({
+            "risk": name,
+            "probability_pct": prob,
+            "impact_pct": impact,
+            "impact_basis": basis,
+            "expected_loss_pct": expected_loss,
+            "probability": _bucket(prob, RISK_PROBABILITY_BUCKETS),
+            "impact": _bucket(abs(impact), RISK_IMPACT_BUCKETS),
+            "severity": _bucket(abs(expected_loss), RISK_SEVERITY_BUCKETS),
+        })
+
+    if len(valid) < 2 and not errors:
+        errors.append("Fewer than 2 risks; return 3-5.")
+    valid.sort(key=lambda x: x["expected_loss_pct"])
+    return valid, errors
+
+
 async def fetch_context(
     session: aiohttp.ClientSession,
     ticker: str,
@@ -526,6 +609,35 @@ async def synthesize(
         return {"error": "Synthesis unavailable."}
     log(f"[Synthesis] Done. verdict={synth.get('verdict')} confidence={synth.get('confidence')}")
 
+    risks, errors = validate_risks(synth)
+    if errors:
+        log(f"[Validate] Risk matrix failed {len(errors)} check(s); retrying synthesis once:")
+        for e in errors:
+            log(f"  - {e}")
+        retry_payload = dict(payload)
+        retry_payload["input"] = (
+            payload["input"]
+            + "\n\nYOUR PREVIOUS ANSWER FAILED VALIDATION. Fix these problems and return the "
+              "full synthesis again:\n- " + "\n- ".join(errors)
+        )
+        retry = _extract_structured(
+            await call_api(session, retry_payload, timeout=SYNTHESIS_TIMEOUT)
+        )
+        if retry is not None:
+            retry_risks, retry_errors = validate_risks(retry)
+            if len(retry_errors) < len(errors) or len(retry_risks) > len(risks):
+                synth, risks, errors = retry, retry_risks, retry_errors
+                log(f"[Validate] Retry used. verdict={synth.get('verdict')}")
+        else:
+            log("[Validate] Retry call failed; keeping the first synthesis.")
+
+    synth["risks"] = risks
+    if errors:
+        synth["_validation"] = {"risks_errors": errors}
+        log(f"[Validate] WARN: {len(errors)} risk error(s) remain after retry; "
+            f"invalid items dropped, {len(risks)} kept. See synthesis._validation.")
+    else:
+        log(f"[Validate] Risk matrix OK ({len(risks)} risks).")
     return synth
 
 

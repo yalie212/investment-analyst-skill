@@ -1,5 +1,10 @@
 """
-JSON schemas for investment-analyst structured outputs (v2).
+JSON schemas for investment-analyst structured outputs (v3).
+
+v3 (2026-12-01): synthesis.risks carries numeric probability_pct, impact_pct
+(downside to equity value) and impact_basis. analyze.py validates them and
+derives the probability/impact/severity buckets and expected_loss_pct, so v2
+consumers that read the bucket fields keep working.
 
 Design principles:
 - Context is a machine-parseable object, not prose. Every headline number the
@@ -17,7 +22,7 @@ Bumping SCHEMA_VERSION invalidates the alpha-generator mapper's v2 fast-path.
 Coordinate the bump with Skills/alpha-generator/scripts/analysis_mapper.py.
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 CONTEXT_SCHEMA = {
     "type": "object",
@@ -351,15 +356,32 @@ SYNTHESIS_SCHEMA = {
             "type": "array",
             "minItems": 2,
             "maxItems": 5,
+            "description": "Numeric risk matrix. Do NOT emit Low/Medium/High buckets or "
+                           "expected loss; analyze.py derives those from the numbers.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "risk": {"type": "string"},
-                    "probability": {"type": "string", "enum": ["Low", "Medium", "High"]},
-                    "impact": {"type": "string", "enum": ["Low", "Medium", "High"]},
-                    "severity": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                    "risk": {
+                        "type": "string",
+                        "description": "Short name of the risk, e.g. 'Equity dilution to fund 2027 capex'.",
+                    },
+                    "probability_pct": {
+                        "type": "number",
+                        "description": "Probability the risk materializes within the time horizon, 0-100.",
+                    },
+                    "impact_pct": {
+                        "type": "number",
+                        "description": "Estimated move in equity value if it materializes, as a NEGATIVE "
+                                       "percent, e.g. -18 for an 18% drawdown. Range -100 to -1.",
+                    },
+                    "impact_basis": {
+                        "type": "string",
+                        "description": "The arithmetic behind impact_pct, with numbers: e.g. '~12% share "
+                                       "issuance + 6% overhang discount' or '-$150M EBITDA x 12x EV/EBITDA "
+                                       "= -$1.8B on $10B EV'. Never empty, never qualitative only.",
+                    },
                 },
-                "required": ["risk", "probability", "impact", "severity"],
+                "required": ["risk", "probability_pct", "impact_pct", "impact_basis"],
             },
         },
         "action": {
@@ -416,3 +438,11 @@ SYNTHESIS_SCHEMA = {
     ],
 }
 
+
+# Thresholds for the buckets analyze.py derives from the numeric risk fields.
+# Probability matches alpha-generator's _pct_to_bucket so both sides agree.
+RISK_PROBABILITY_BUCKETS = ((40, "High"), (20, "Medium"), (0, "Low"))
+# Absolute impact_pct (drawdown to equity value).
+RISK_IMPACT_BUCKETS = ((25, "High"), (10, "Medium"), (0, "Low"))
+# Absolute expected_loss_pct = probability_pct * |impact_pct| / 100.
+RISK_SEVERITY_BUCKETS = ((8, "High"), (3, "Medium"), (0, "Low"))
