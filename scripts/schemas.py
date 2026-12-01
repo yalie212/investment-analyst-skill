@@ -6,6 +6,13 @@ v3 (2026-12-01): synthesis.risks carries numeric probability_pct, impact_pct
 derives the probability/impact/severity buckets and expected_loss_pct, so v2
 consumers that read the bucket fields keep working.
 
+v3 + filings (2026-12-01, additive, no version bump): a Filings analyst runs
+between context and the other analysts. Its digest is injected as
+context.filings (not part of CONTEXT_SCHEMA, the context model never emits
+it), its perspective lands in perspectives["Filings"] (FILINGS_SCHEMA), the
+deterministic EDGAR pull is saved at top-level `filings_data`, and the gate
+result at synthesis.filings_gate. Files without these keys stay valid.
+
 Design principles:
 - Context is a machine-parseable object, not prose. Every headline number the
   analysts and the mapper need lives at a stable key. If a field is unknown,
@@ -446,3 +453,77 @@ RISK_PROBABILITY_BUCKETS = ((40, "High"), (20, "Medium"), (0, "Low"))
 RISK_IMPACT_BUCKETS = ((25, "High"), (10, "Medium"), (0, "Low"))
 # Absolute expected_loss_pct = probability_pct * |impact_pct| / 100.
 RISK_SEVERITY_BUCKETS = ((8, "High"), (3, "Medium"), (0, "Low"))
+
+
+# --- Filings analyst (runs before the other analysts) ---
+FILINGS_RED_FLAG_CATEGORIES = [
+    "going_concern", "controls_material_weakness", "restatement_non_reliance",
+    "auditor_change", "late_filing", "covenant_or_default", "dilution_financing",
+    "off_balance_sheet", "accounting_policy_change", "revenue_quality",
+    "related_party", "customer_concentration", "litigation_regulatory",
+    "new_risk_factor", "governance_compensation", "other",
+]
+FILINGS_RED_FLAG_SEVERITIES = ["Critical", "High", "Medium", "Low"]
+
+FILINGS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{k: ANALYST_SCHEMA["properties"][k] for k in (
+            "conviction", "stance", "key_metrics", "strengths", "concerns",
+            "bottom_line", "sources")},
+        "filing_summary": {
+            "type": "string",
+            "description": "3-5 sentences the other analysts will read: what the latest "
+                           "filings say that news coverage does not. Numbers, not adjectives.",
+        },
+        "red_flags": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Issues found in the filings, worst first. Empty array if none. "
+                           "Every item must cite the filing it came from.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "string", "description": "Short name of the issue."},
+                    "category": {"type": "string", "enum": FILINGS_RED_FLAG_CATEGORIES},
+                    "severity": {"type": "string", "enum": FILINGS_RED_FLAG_SEVERITIES},
+                    "form": {"type": "string", "description": "e.g. 10-K, 10-Q, 8-K, S-3, DEF 14A."},
+                    "filing_date": {"type": "string", "description": "YYYY-MM-DD."},
+                    "url": {"type": "string", "description": "sec.gov URL of the filing."},
+                    "detail": {
+                        "type": "string",
+                        "description": "What the filing says, with the figure or quoted phrase, "
+                                       "and why it matters to equity value.",
+                    },
+                },
+                "required": ["flag", "category", "severity", "form", "filing_date", "url", "detail"],
+            },
+        },
+        "upcoming_filing_catalysts": {
+            "type": "array",
+            "description": "Dated events disclosed in filings: lockup expiries, convert "
+                           "maturities or conversion windows, debt maturities, covenant tests, "
+                           "10-Q/10-K due dates, shareholder votes, litigation dates.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "YYYY-MM-DD or YYYY-MM."},
+                    "event": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": ["date", "event"],
+            },
+        },
+    },
+    "required": ["conviction", "stance", "key_metrics", "strengths", "concerns",
+                 "bottom_line", "filing_summary", "red_flags"],
+}
+
+# Gate applied in code after synthesis. "block" comes only from facts the code
+# verified in EDGAR (8-K items 1.03/4.02/3.01, late-filing notices, going-concern
+# doubt stated without hedging). "caution" also comes from those sources or from
+# a validated Critical red flag from the Filings analyst. The model alone can
+# never trigger "block".
+FILINGS_GATE_POSITION_CAP_PCT = {"block": 1.0, "caution": 3.0}
+FILINGS_GATE_VERDICT_CAP = {"block": "HOLD", "caution": "BUY"}
+VERDICT_ORDER = ["STRONG SELL", "SELL", "HOLD", "BUY", "STRONG BUY"]

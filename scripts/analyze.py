@@ -10,11 +10,20 @@ Schema v2 (2026-07-03):
   (see schemas.SYNTHESIS_SCHEMA). Downstream consumers (alpha-generator) read
   fields by dict access rather than regex-scraping.
 
-Phase 1: Fetch structured context, then run analysts sequentially with 5s gaps.
+Phase 1: Fetch structured context and the deterministic SEC EDGAR pull
+         (edgar.py) concurrently; XBRL TTM revenue/net income override the
+         context's web-sourced values.
+Phase 1b: Filings analyst reads the EDGAR pull + filing documents; its output
+          is validated (retry once), code-verified hard flags are merged in,
+          and a digest is injected as context.filings for every later analyst.
+Phase 1c: Remaining analysts run sequentially with 5s gaps.
 Phase 2: Synthesize all results into a structured verdict.
 Phase 2b: Validate synthesis.risks (numeric fields + basis); retry the CIO call
           once with the errors if invalid; derive buckets and expected loss.
-Phase 3: Save JSON with schema_version: 3 and emit stderr handoff marker.
+Phase 2c: Filings gate: code caps verdict and position size when EDGAR shows
+          block/caution hard flags (schemas.FILINGS_GATE_*).
+Phase 3: Redact the SEC contact if it leaked, save JSON with schema_version: 3,
+         emit stderr handoff marker.
 
 Returns ONLY JSON to stdout - all logs go to stderr.
 """
@@ -26,13 +35,21 @@ import json
 import sys
 import argparse
 import random
+import re
 from pathlib import Path
 
+import edgar
 from schemas import (
     SCHEMA_VERSION,
     CONTEXT_SCHEMA,
     ANALYST_SCHEMA,
     SYNTHESIS_SCHEMA,
+    FILINGS_SCHEMA,
+    FILINGS_RED_FLAG_CATEGORIES,
+    FILINGS_RED_FLAG_SEVERITIES,
+    FILINGS_GATE_POSITION_CAP_PCT,
+    FILINGS_GATE_VERDICT_CAP,
+    VERDICT_ORDER,
     RISK_PROBABILITY_BUCKETS,
     RISK_IMPACT_BUCKETS,
     RISK_SEVERITY_BUCKETS,
@@ -44,7 +61,10 @@ TOKEN = os.environ.get("ZO_CLIENT_IDENTITY_TOKEN", "")
 
 SCRIPT_DIR = Path(__file__).parent
 ANALYSTS_DIR = SCRIPT_DIR.parent / "analysts"
+# "phase": "pre" analysts run after context and before everyone else; their
+# output is injected into the shared context.
 ANALYSTS = {
+    "filings":   {"dir": "filings-analyst",   "label": "Filings", "phase": "pre"},
     "value":     {"dir": "value-analyst",     "label": "Value"},
     "growth":    {"dir": "growth-analyst",    "label": "Growth"},
     "macro":     {"dir": "macro-analyst",     "label": "Macro"},
@@ -72,6 +92,7 @@ MAX_RETRIES = 3
 ANALYST_TIMEOUT = 300  # seconds per analyst
 CONTEXT_TIMEOUT = 360  # prefetch call also gathers shared_research (news, revisions, industry, bull/bear)
 SYNTHESIS_TIMEOUT = 360
+FILINGS_TIMEOUT = 480  # reads filing documents on top of the EDGAR pull
 
 # --- Backoff configuration (2026-07-06) ---
 # Linear backoff on 429/503 was too aggressive and synchronized across
@@ -153,7 +174,9 @@ ANALYST_SYSTEM = """=== TICKER: {ticker} ===
 
 A structured `context` object has already been prepared. It includes a `shared_research` block (news summary, recent sell-side revisions, industry/competitive context, and the bull/bear points from published coverage) that was fetched ONCE for every analyst. **Use it directly.** Do NOT re-fetch price, P/E, market cap, 52-week range, recent news flow, analyst revisions, or industry backdrop — that research is already in front of you.
 
-Only spend web-search budget on data unique to your role that is NOT already in context — e.g. live option chain / IV for Options, chart levels / RSI / volume for Technical, insider filings for Sentiment, balance-sheet detail for Risk. If the answer is already in `shared_research`, reason from it instead of searching again.
+When present, `context.filings` is the SEC-filings digest: XBRL metrics computed from the filings (TTM FCF, SBC % of revenue, YoY share change, net debt, debt maturities, DSO, accruals), red flags with sec.gov citations, filing-disclosed dated events, and the filings gate level. Treat its numbers as primary-source and authoritative over web figures. Do not re-research filings it already covers.
+
+Only spend web-search budget on data unique to your role that is NOT already in context — e.g. live option chain / IV for Options, chart levels / RSI / volume for Technical, Form 4 / 13F filings for Sentiment. If the answer is already in `shared_research` or `filings`, reason from it instead of searching again.
 
 CONTEXT:
 ```json
@@ -202,6 +225,7 @@ Return a JSON object matching the synthesis schema. Key points:
 1. **Weight the analysts correctly.**
    - **Thesis-driving** (Value, Growth, Macro): they set the buy/sell/hold verdict.
    - **Tactical** (Technical, Risk, Sentiment, Options): they modulate sizing, timing, and structure — they do NOT drive the verdict alone.
+   - **Gating** (Filings): it does not argue for a BUY, but its red flags limit what you can recommend. `context.filings.gate` is enforced in code after you answer: level "block" caps the verdict at HOLD and position size at 1%; "caution" caps the verdict at BUY and size at 3%. Answer within the gate so your entry, sizing, and stop make sense at the capped size. Use the filing figures (share change, SBC, net debt, maturities) in impact_basis where relevant.
    - Do NOT let bullish sentiment justify a BUY when Value/Growth/Macro are weak.
    - If sentiment is euphoric and positioning is crowded, reduce sizing even if the thesis is intact.
 
@@ -221,7 +245,7 @@ Return a JSON object matching the synthesis schema. Key points:
 
 7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Put strikes, expiry, premium, max loss, and breakeven in `structure`; copy `risk_warning` verbatim (never empty). Empty array if the thesis is a full exit or the Options analyst didn't run.
 
-8. **catalysts**: short/medium/long-term drivers derived from the analysts' key catalysts.
+8. **catalysts**: short/medium/long-term drivers derived from the analysts' key catalysts, including dated events in `context.filings.upcoming` (lockups, convert maturities, debt maturities).
 
 Be numerate. Every price target and probability is a number, not a string."""
 
@@ -641,6 +665,312 @@ async def synthesize(
     return synth
 
 
+# --------------------------------------------------------------------------
+# Filings analyst (Phase 1b) and filings gate (Phase 2c)
+# --------------------------------------------------------------------------
+
+FILINGS_INPUT = """You are the Filings analyst for {ticker}.
+
+A deterministic SEC EDGAR pull has already been run. Its numbers come straight from XBRL and the filing index; do NOT recompute or second-guess them. `hard_flags` were detected by code (8-K item codes, late-filing notices, control and going-concern language) — each one must appear in your `red_flags` with your read of it. `text_signals` are keyword hits that need your judgment (most "material weakness" mentions are boilerplate; say so only if one is real). `new_risk_factors` are paragraphs in the latest 10-K with little overlap with the prior 10-K: judge which are substantive.
+
+EDGAR DATA:
+```json
+{edgar_json}
+```
+
+--- YOUR ROLE INSTRUCTIONS ---
+
+{role_prompt}"""
+
+
+def edgar_for_prompt(data: dict) -> str:
+    """Prompt-facing EDGAR data: drops the contact status and bulky raw fields."""
+    slim = {k: v for k, v in data.items() if k not in ("contact", "fetched_at")}
+    m = slim.get("metrics")
+    if isinstance(m, dict):
+        slim["metrics"] = {k: v for k, v in m.items() if v is not None}
+    return json.dumps(slim, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+_NAME_STOPWORDS = {"inc", "corp", "corporation", "ltd", "limited", "plc", "co", "company",
+                   "holdings", "group", "the", "sa", "nv", "ag", "se", "class", "a", "b"}
+
+
+def _name_tokens(name: str) -> set:
+    return {t for t in re.findall(r"[a-z0-9]+", (name or "").lower()) if t not in _NAME_STOPWORDS}
+
+
+def apply_edgar_to_context(context: dict, data: dict) -> None:
+    """Replace web-sourced TTM revenue / net income with XBRL values (USD only),
+    and flag a company-name mismatch between the context call and EDGAR."""
+    if not data.get("available"):
+        return
+    a, b = _name_tokens(context.get("company_name", "")), _name_tokens(data.get("entity_name", ""))
+    if a and b and not (a & b):
+        log(f"[EDGAR] WARN: context company '{context.get('company_name')}' does not match "
+            f"EDGAR entity '{data.get('entity_name')}'. Check the ticker.")
+        context["_edgar_name_mismatch"] = {"context": context.get("company_name"),
+                                           "edgar": data.get("entity_name")}
+    metrics = data.get("metrics") or {}
+    overrides = {}
+    for field, key in (("revenue_ttm_usd", "revenue_ttm"), ("net_income_ttm_usd", "net_income_ttm")):
+        x = metrics.get(key)
+        if not isinstance(x, dict) or x.get("unit") != "USD" or x.get("value") is None:
+            continue
+        old = context.get(field)
+        context[field] = x["value"]
+        overrides[field] = {"web": old, "edgar": x["value"], "period_end": x.get("period_end")}
+    if overrides:
+        context["_edgar_overrides"] = overrides
+        context.setdefault("sources", []).append(
+            {"label": "SEC EDGAR XBRL companyfacts", "url": data.get("metrics_source", "")})
+        log(f"[EDGAR] Context TTM figures replaced from XBRL: {', '.join(overrides)}")
+
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def validate_filings(out: dict) -> tuple[dict, list[str]]:
+    """Check the Filings analyst's red_flags citations. Returns (cleaned, errors);
+    invalid red flags are dropped from the cleaned copy."""
+    errors: list[str] = []
+    if not str(out.get("filing_summary") or "").strip():
+        errors.append("`filing_summary` is empty.")
+    flags = out.get("red_flags")
+    if not isinstance(flags, list):
+        errors.append("`red_flags` must be an array (empty if none).")
+        flags = []
+    kept = []
+    for i, f in enumerate(flags, 1):
+        if not isinstance(f, dict):
+            errors.append(f"red_flags[{i}] is not an object.")
+            continue
+        label = f"red_flags[{i}] ({str(f.get('flag') or '')[:40] or 'unnamed'})"
+        e = []
+        if "sec.gov" not in str(f.get("url") or ""):
+            e.append(f"{label}: `url` must be the sec.gov URL of the filing, got {f.get('url')!r}.")
+        if not _DATE_RE.match(str(f.get("filing_date") or "")):
+            e.append(f"{label}: `filing_date` must be YYYY-MM-DD, got {f.get('filing_date')!r}.")
+        if not str(f.get("form") or "").strip():
+            e.append(f"{label}: `form` is empty.")
+        if f.get("severity") not in FILINGS_RED_FLAG_SEVERITIES:
+            e.append(f"{label}: `severity` must be one of {FILINGS_RED_FLAG_SEVERITIES}.")
+        if f.get("category") not in FILINGS_RED_FLAG_CATEGORIES:
+            e.append(f"{label}: `category` {f.get('category')!r} is not an allowed value.")
+        if len(str(f.get("detail") or "").strip()) < 20:
+            e.append(f"{label}: `detail` must state what the filing says and why it matters.")
+        if e:
+            errors.extend(e)
+        else:
+            kept.append(f)
+    cleaned = dict(out)
+    cleaned["red_flags"] = kept
+    return cleaned, errors
+
+
+_HARD_FLAG_CATEGORY = {
+    "1.03": "going_concern", "4.02": "restatement_non_reliance", "3.01": "other",
+    "2.04": "covenant_or_default", "4.01": "auditor_change", "1.05": "other",
+    "2.06": "accounting_policy_change",
+}
+
+
+def _hard_flag_category(flag: dict) -> str:
+    text = flag.get("flag", "")
+    m = re.search(r"Item (\d\.\d\d)", text)
+    if m:
+        return _HARD_FLAG_CATEGORY.get(m.group(1), "other")
+    if "Late filing" in text:
+        return "late_filing"
+    if "Going-concern" in text:
+        return "going_concern"
+    if "Controls" in text:
+        return "controls_material_weakness"
+    return "other"
+
+
+def merge_hard_flags(out: dict, data: dict) -> None:
+    """Every code-detected hard flag ends up in red_flags, even if the model skipped it."""
+    flags = out.setdefault("red_flags", [])
+    cited = {(f.get("url"), f.get("category")) for f in flags}
+    cited_urls = {f.get("url") for f in flags}
+    for h in data.get("hard_flags") or []:
+        cat = _hard_flag_category(h)
+        if (h.get("url"), cat) in cited or (h.get("url") in cited_urls and cat == "other"):
+            continue
+        flags.append({
+            "flag": h.get("flag"),
+            "category": cat,
+            "severity": "Critical" if h.get("level") == "block" else "High",
+            "form": h.get("form"),
+            "filing_date": h.get("filing_date"),
+            "url": h.get("url"),
+            "detail": (h.get("snippet") or h.get("flag") or "")[:500]
+                      + " [detected by code; not reviewed by the Filings analyst]",
+            "source": "edgar.py",
+        })
+    order = {s: i for i, s in enumerate(FILINGS_RED_FLAG_SEVERITIES)}
+    flags.sort(key=lambda f: order.get(f.get("severity"), 9))
+
+
+def filings_gate(data: dict | None, filings_out: dict | None) -> dict:
+    """Gate level and reasons. 'block' only from code-verified EDGAR facts."""
+    reasons, level = [], "none"
+    for h in (data or {}).get("hard_flags") or []:
+        reasons.append({k: h.get(k) for k in ("flag", "level", "form", "filing_date", "url")}
+                       | {"source": "edgar.py"})
+        if h.get("level") == "block":
+            level = "block"
+        elif h.get("level") == "caution" and level == "none":
+            level = "caution"
+    for f in (filings_out or {}).get("red_flags") or []:
+        if f.get("severity") == "Critical" and f.get("source") != "edgar.py":
+            reasons.append({"flag": f.get("flag"), "level": "caution", "form": f.get("form"),
+                            "filing_date": f.get("filing_date"), "url": f.get("url"),
+                            "source": "Filings analyst"})
+            if level == "none":
+                level = "caution"
+    gate = {"level": level, "reasons": reasons}
+    if level != "none":
+        gate["max_position_pct"] = FILINGS_GATE_POSITION_CAP_PCT[level]
+        gate["verdict_cap"] = FILINGS_GATE_VERDICT_CAP[level]
+    return gate
+
+
+EDGAR_METRIC_KEYS = {
+    "fcf_ttm": "fcf_ttm_usd", "fcf_margin_pct": "fcf_margin_pct",
+    "sbc_pct_revenue": "sbc_pct_revenue", "share_change_yoy_pct": "share_change_yoy_pct",
+    "net_debt": "net_debt_usd", "interest_coverage_x": "interest_coverage_x",
+    "dso_days": "dso_days", "dso_days_1y_ago": "dso_days_1y_ago",
+    "accruals_ratio_pct": "accruals_ratio_pct",
+}
+
+
+def build_filings_context(data: dict | None, filings_out: dict | None, gate: dict) -> dict:
+    """Compact digest injected as context.filings for the other analysts and the CIO."""
+    if not data or not data.get("available"):
+        return {"available": False,
+                "reason": (data or {}).get("reason") or "EDGAR pull did not run."}
+    metrics = data.get("metrics") or {}
+    derived = metrics.get("derived") or {}
+    digest = {
+        "available": True,
+        "entity_name": data.get("entity_name"),
+        "filer_type": data.get("filer_type"),
+        "latest_annual": data.get("latest_annual"),
+        "latest_quarterly": data.get("latest_quarterly"),
+        "metrics": {EDGAR_METRIC_KEYS[k]: derived.get(k) for k in EDGAR_METRIC_KEYS},
+        "debt_maturities": metrics.get("debt_maturities"),
+        "capital_raising_filings_12m": [
+            f"{c['form']} {c['filing_date']}" for c in data.get("capital_raising_12m") or []],
+        "gate": {k: gate[k] for k in ("level", "max_position_pct", "verdict_cap") if k in gate},
+    }
+    if filings_out and "error" not in filings_out:
+        digest["summary"] = filings_out.get("filing_summary")
+        digest["red_flags"] = [
+            {k: f.get(k) for k in ("flag", "category", "severity", "form", "filing_date", "url", "detail")}
+            for f in filings_out.get("red_flags") or []]
+        digest["upcoming"] = filings_out.get("upcoming_filing_catalysts") or []
+    else:
+        digest["red_flags"] = [
+            {k: h.get(k) for k in ("flag", "level", "form", "filing_date", "url")}
+            for h in data.get("hard_flags") or []]
+        digest["note"] = "Filings analyst did not run; only code-detected flags are listed."
+    return digest
+
+
+async def run_filings_analyst(
+    session: aiohttp.ClientSession,
+    ticker: str,
+    context: dict,
+    data: dict,
+    model: str,
+) -> dict:
+    """Run the Filings analyst on the EDGAR pull; validate citations, retry once."""
+    name = analyst_label("filings")
+    role_prompt = load_analyst_prompt("filings")
+    if role_prompt.startswith("Error:"):
+        log(f"[{name}] {role_prompt}")
+        return {"error": role_prompt}
+    if not data.get("available"):
+        log(f"[{name}] Skipped: {data.get('reason')}")
+        return {"error": f"No SEC filings: {data.get('reason')}"}
+
+    log(f"[{name}] Starting filings review of {ticker}...")
+    system_text = ANALYST_SYSTEM.format(ticker=ticker, context_json=context_for_prompt(context))
+    input_text = FILINGS_INPUT.format(ticker=ticker, edgar_json=edgar_for_prompt(data),
+                                      role_prompt=role_prompt)
+    payload = {
+        "input": f"{system_text}\n\n{input_text}",
+        "model_name": model,
+        "output_format": FILINGS_SCHEMA,
+    }
+    out = _extract_structured(await call_api(session, payload, timeout=FILINGS_TIMEOUT))
+    if out is None:
+        log(f"[{name}] Failed after {MAX_RETRIES} attempts; continuing with code-detected flags only.")
+        return {"error": f"Analysis unavailable after {MAX_RETRIES} retries."}
+
+    cleaned, errors = validate_filings(out)
+    if errors:
+        log(f"[Validate] Filings output failed {len(errors)} check(s); retrying once:")
+        for e in errors:
+            log(f"  - {e}")
+        retry_payload = dict(payload)
+        retry_payload["input"] = (payload["input"] + "\n\nYOUR PREVIOUS ANSWER FAILED VALIDATION. "
+                                  "Fix these problems and return the full answer again:\n- "
+                                  + "\n- ".join(errors))
+        retry = _extract_structured(await call_api(session, retry_payload, timeout=FILINGS_TIMEOUT))
+        if retry is not None:
+            r_clean, r_errors = validate_filings(retry)
+            if len(r_errors) < len(errors):
+                cleaned, errors = r_clean, r_errors
+                log("[Validate] Filings retry used.")
+    if errors:
+        cleaned["_validation"] = {"red_flag_errors": errors}
+        log(f"[Validate] WARN: {len(errors)} filings error(s) remain; invalid red flags dropped.")
+
+    merge_hard_flags(cleaned, data)
+    derived = (data.get("metrics") or {}).get("derived") or {}
+    km = cleaned.setdefault("key_metrics", {})
+    for src, dst in EDGAR_METRIC_KEYS.items():
+        if derived.get(src) is not None:
+            km[dst] = derived[src]
+    log(f"[{name}] Done. stance={cleaned.get('stance')} red_flags={len(cleaned.get('red_flags') or [])}")
+    return cleaned
+
+
+def apply_filings_gate(synth: dict, gate: dict) -> None:
+    """Cap verdict and position size per the gate; record what changed."""
+    record = dict(gate)
+    record["changes"] = []
+    if gate["level"] != "none" and "error" not in synth:
+        cap = gate["verdict_cap"]
+        verdict = synth.get("verdict")
+        if verdict in VERDICT_ORDER and VERDICT_ORDER.index(verdict) > VERDICT_ORDER.index(cap):
+            synth["verdict"] = cap
+            record["changes"].append(f"verdict {verdict} -> {cap}")
+        action = synth.get("action") or {}
+        size = action.get("position_size_pct")
+        if isinstance(size, (int, float)) and size > gate["max_position_pct"]:
+            action["position_size_pct"] = gate["max_position_pct"]
+            record["changes"].append(f"position_size_pct {size} -> {gate['max_position_pct']}")
+        if record["changes"]:
+            log(f"[Gate] Filings gate '{gate['level']}' applied: {'; '.join(record['changes'])}")
+    synth["filings_gate"] = record
+
+
+def redact_contact(obj):
+    """Belt and braces: the SEC contact must never reach saved or printed output."""
+    contact = edgar.contact_value()
+    if not contact:
+        return obj
+    text = json.dumps(obj)
+    if contact.lower() not in text.lower():
+        return obj
+    log("[Redact] WARN: SEC contact address found in output; redacted before save.")
+    return json.loads(re.sub(re.escape(contact), "[redacted]", text, flags=re.I))
+
+
 async def main():
     parser = argparse.ArgumentParser(description="Multi-perspective investment analysis (schema v2)")
     parser.add_argument("ticker", nargs="?", default="NVDA")
@@ -662,6 +992,9 @@ async def main():
 
     available_analysts = load_analyst_names()
     log(f"[Setup] Found analysts: {[analyst_label(s) for s in available_analysts]}")
+    if not edgar.contact_status()["configured"]:
+        log("[EDGAR] SEC_EDGAR_CONTACT is not set; using a placeholder contact. "
+            "Set it in Zo Settings > Advanced > Secrets.")
     log(f"[Setup] Model: {effective_model}")
 
     if args.perspective:
@@ -712,15 +1045,45 @@ async def main():
 
         log(f"[Phase 1] Structured context + {len(available_analysts)} analyst(s) for {ticker}")
 
-        context = await fetch_context(session, ticker, effective_model)
+        async def _edgar_pull():
+            try:
+                return await asyncio.to_thread(edgar.fetch_filings, ticker)
+            except Exception as e:
+                log(f"[EDGAR] Pull failed (non-fatal): {e}")
+                return {"available": False, "reason": f"EDGAR pull failed: {e}"}
+
+        context, filings_data = await asyncio.gather(
+            fetch_context(session, ticker, effective_model), _edgar_pull())
+        if filings_data.get("available"):
+            log(f"[EDGAR] {filings_data.get('entity_name')} ({filings_data.get('filer_type')}): "
+                f"{len(filings_data.get('hard_flags') or [])} hard flag(s), "
+                f"gate={filings_data.get('gating_level')}")
+        else:
+            log(f"[EDGAR] No filings: {filings_data.get('reason')}")
+        apply_edgar_to_context(context, filings_data)
 
         perspectives: dict = {}
-        for i, slug in enumerate(available_analysts):
+        pre = [s for s in available_analysts if ANALYSTS[s].get("phase") == "pre"]
+        main_analysts = [s for s in available_analysts if ANALYSTS[s].get("phase") != "pre"]
+        filings_out = None
+        if "filings" in pre:
+            log("[Phase 1b] Filings analyst...")
+            filings_out = await run_filings_analyst(
+                session, ticker, context, filings_data, effective_model)
+            if not filings_out.get("error", "").startswith("No SEC filings"):
+                perspectives[analyst_label("filings")] = filings_out
+            if main_analysts:
+                await asyncio.sleep(inter_gap)
+        gate = filings_gate(filings_data, filings_out if filings_out and "error" not in filings_out else None)
+        context["filings"] = build_filings_context(
+            filings_data, filings_out if filings_out and "error" not in filings_out else None, gate)
+
+        for i, slug in enumerate(main_analysts):
             log(f"[Phase 1] Running {analyst_label(slug)} analyst...")
             perspectives[analyst_label(slug)] = await run_analyst(
                 session, ticker, slug, context, effective_model,
             )
-            if i < len(available_analysts) - 1:
+            if i < len(main_analysts) - 1:
                 await asyncio.sleep(inter_gap)
 
         errors = [k for k, v in perspectives.items()
@@ -734,7 +1097,9 @@ async def main():
                 "context": context,
                 "perspective": analyst_label(args.perspective),
                 "analysis": perspectives.get(analyst_label(args.perspective), {}),
+                "filings_data": filings_data,
             }
+            output = redact_contact(output)
             if args.email:
                 output["_email_to"] = args.email
             out_path = RESULTS_DIR / f"{ticker}_analysis.json"
@@ -749,6 +1114,7 @@ async def main():
 
         log(f"[Phase 2] Synthesizing verdict...")
         synthesis = await synthesize(session, ticker, context, perspectives, effective_model)
+        apply_filings_gate(synthesis, gate)
 
         output = {
             "schema_version": SCHEMA_VERSION,
@@ -756,7 +1122,9 @@ async def main():
             "context": context,
             "perspectives": perspectives,
             "synthesis": synthesis,
+            "filings_data": filings_data,
         }
+        output = redact_contact(output)
         if args.email:
             output["_email_to"] = args.email
 
