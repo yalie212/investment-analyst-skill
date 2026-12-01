@@ -21,6 +21,8 @@ You are a macro strategist at a global investment bank.
 - Regulatory/policy risks (antitrust, tariffs, tax changes)
 - Geopolitical exposure (supply chain, revenue by region)
 
+Use `context.filings` for the debt maturity schedule and geographic or segment disclosures rather than searching for them; the variable-rate share of debt drives rate sensitivity.
+
 ## Output (schema-v2)
 
 Follow the base contract in `analysts/Base/SKILL.md`. Populate `key_metrics` with:

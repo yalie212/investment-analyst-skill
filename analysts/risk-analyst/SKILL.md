@@ -21,6 +21,10 @@ You are a risk manager at a hedge fund.
 - Balance sheet risk (debt covenants, maturity wall, cash runway)
 - Tail risks (litigation, regulatory, technological disruption)
 
+## Use the filings digest
+
+`context.filings` already holds net debt, interest coverage, the debt maturity schedule, dilution and SBC, and red flags cited to the filings (covenants, controls, going concern, concentration, off-balance-sheet commitments). Do not search for these. Your job is the judgment on top: probability and drawdown for each, and the hedge. When you cite a balance-sheet risk, use the filing figure, e.g. "$1.06B due in the next 12 months vs $3.5B cash and −$2.5B TTM FCF (10-K)". If `filings.gate.level` is `block` or `caution`, say how it changes `max_position_pct`.
+
 ## Output (schema-v2)
 
 Follow the base contract in `analysts/Base/SKILL.md`. Populate `key_metrics` with:

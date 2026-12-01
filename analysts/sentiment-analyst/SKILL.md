@@ -29,7 +29,7 @@ Cover all five of these. Be specific; cite sources with URLs.
 2. **News flow** — Volume of coverage in the last 1-2 weeks, dominant tone (positive/neutral/negative), and whether the narrative is shifting. A flood of positive headlines often marks local tops; a narrative pivot is more actionable than headline count.
 3. **Institutional positioning** — Recent 13F changes, notable funds adding/trimming, short interest as % of float, days-to-cover. Flag crowded longs and crowded shorts.
 4. **Analyst consensus & revisions** — Current consensus rating, price target distribution, recent upgrades/downgrades, EPS estimate revisions (up or down) over last 30/90 days. Revisions matter more than levels.
-5. **Insider activity** — Form 4 filings over last 3-6 months. Distinguish cluster buys (multiple insiders, meaningful $) from routine sells (10b5-1 plans). Insider buying is a high-quality signal; selling is noisy.
+5. **Insider activity** — Form 4 filings over last 3-6 months. Form 4, 13F and 13D/G stay with you; company disclosures (10-K, 10-Q, 8-K, S-3, proxy) belong to the Filings analyst, so read those from `context.filings` instead of searching. Distinguish cluster buys (multiple insiders, meaningful $) from routine sells (10b5-1 plans). Insider buying is a high-quality signal; selling is noisy.
 
 ## Interpretation Framework
 

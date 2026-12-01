@@ -36,7 +36,7 @@ Cover all five. Be specific; cite sources with URLs and date-stamps.
 2. **Term structure & skew** — Is the front-month richer than back months (event-driven IV crush setup)? Is put skew steep (downside fear/hedging demand) or flat (complacency)? Call skew on hot names signals chase risk.
 3. **Put/Call ratio & positioning** — Current P/C ratio (volume and open interest), trend over last 1-4 weeks. Extremes flag contrarian signals. Note unusual options activity (large sweeps, block trades, opening orders).
 4. **Gamma positioning & max pain** — Dealer gamma exposure (positive gamma = dampening price action; negative gamma = amplifying). Max pain strike for upcoming expiries. These hint at where price tends to gravitate or where moves can accelerate.
-5. **Catalysts in the window** — Earnings, FDA, Fed, ex-div, lockup expiry within strategy tenor. Pick expiries deliberately around them: expire before the event to avoid IV crush, or sell premium after it. Flag early-assignment risk on short calls ahead of ex-div dates.
+5. **Catalysts in the window** — Earnings, FDA, Fed, ex-div, lockup expiry within strategy tenor. Check `context.filings.upcoming` for lockups, convertible conversion windows and offering-related dates; convert hedging and ATM selling can pin or press the stock. Pick expiries deliberately around them: expire before the event to avoid IV crush, or sell premium after it. Flag early-assignment risk on short calls ahead of ex-div dates.
 
 ## Strategy Menu (vanilla + spreads only)
 
