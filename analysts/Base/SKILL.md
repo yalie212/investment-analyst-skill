@@ -24,6 +24,7 @@ A JSON object matching `ANALYST_SCHEMA`. The caller enforces the shape via `outp
 ```json
 {
   "conviction": "High | Medium | Low",
+  "stance": "Bullish | Neutral | Bearish",
   "position_pct": 0-100 or null,
   "key_metrics": {
     "role_specific_field_1": ...,
@@ -36,8 +37,10 @@ A JSON object matching `ANALYST_SCHEMA`. The caller enforces the shape via `outp
 ```
 
 Role-specific extras (optional):
-- **Options** analyst: also include `options_strategies[]` with 3-5 concrete vanilla or spread structures.
+- **Options** analyst: also include `options_strategies[]` with 3-5 concrete vanilla or spread structures, each with premium, max gain, max loss, breakeven, quote timestamp, and a non-empty risk warning.
 - **Risk** analyst: also include `hedging_ideas[]` with 2-3 specific hedges.
+
+`conviction` is how sure you are; `stance` is which way your evidence points. Both are required — a High-conviction Bearish read and a High-conviction Bullish read must be distinguishable.
 
 ## Content standards
 

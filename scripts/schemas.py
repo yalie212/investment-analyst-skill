@@ -26,6 +26,17 @@ CONTEXT_SCHEMA = {
             "type": "string",
             "description": "YYYY-MM-DD date the quote and financials are current as of.",
         },
+        "company_name": {
+            "type": "string",
+            "description": "Full legal/common name of the company this ticker actually resolved "
+                           "to after a web search (e.g. 'Almonty Industries Inc.', not a guess "
+                           "from memory). Tickers can be ambiguous, reused across exchanges, or "
+                           "confusable with similarly-spelled tickers — verify, don't assume.",
+        },
+        "exchange": {
+            "type": "string",
+            "description": "Primary listing exchange confirmed via the same search, e.g. NASDAQ, NYSE, HKEX, SSE.",
+        },
         "price": {
             "type": "number",
             "description": "Last close in USD (or CNY for A-shares). Omit this field entirely if unknown.",
@@ -136,7 +147,7 @@ CONTEXT_SCHEMA = {
                            "downstream analysts read to orient themselves.",
         },
     },
-    "required": ["as_of", "narrative", "sources"],
+    "required": ["as_of", "company_name", "exchange", "narrative", "sources"],
 }
 
 
@@ -148,6 +159,12 @@ ANALYST_SCHEMA = {
             "type": "string",
             "enum": ["High", "Medium", "Low"],
             "description": "Overall confidence in your take on this asset.",
+        },
+        "stance": {
+            "type": "string",
+            "enum": ["Bullish", "Neutral", "Bearish"],
+            "description": "Direction of your view on the asset from your role's angle. "
+                           "Conviction says how sure you are; stance says which way.",
         },
         "position_pct": {
             "type": "number",
@@ -203,10 +220,30 @@ ANALYST_SCHEMA = {
                         "description": "Approximate credit received or debit paid, "
                                        "e.g. '~$0.25 credit'.",
                     },
+                    "max_gain": {
+                        "type": "string",
+                        "description": "Per-contract max gain in dollars, or 'Unlimited' / 'Capped at strike - basis + premium'.",
+                    },
+                    "max_loss": {
+                        "type": "string",
+                        "description": "Per-contract max loss in dollars, or the floor for stock-plus-option structures.",
+                    },
+                    "breakeven": {
+                        "type": "string",
+                        "description": "Breakeven price(s) of the underlying at expiry.",
+                    },
+                    "quote_as_of": {
+                        "type": "string",
+                        "description": "Timestamp of the chain quote used, e.g. '2026-12-01 14:35 ET (delayed)'.",
+                    },
                     "when_to_use": {"type": "string"},
-                    "risk_warning": {"type": "string"},
+                    "risk_warning": {
+                        "type": "string",
+                        "description": "Explicit risk caveat: leverage, assignment, IV crush, margin, liquidity. Never empty.",
+                    },
                 },
-                "required": ["name", "structure", "when_to_use"],
+                "required": ["name", "structure", "premium", "max_gain", "max_loss",
+                             "breakeven", "quote_as_of", "when_to_use", "risk_warning"],
             },
         },
         "hedging_ideas": {
@@ -220,7 +257,7 @@ ANALYST_SCHEMA = {
             "items": {"type": "string"},
         },
     },
-    "required": ["conviction", "key_metrics", "strengths", "concerns", "bottom_line"],
+    "required": ["conviction", "stance", "key_metrics", "strengths", "concerns", "bottom_line"],
 }
 
 
@@ -295,6 +332,16 @@ SYNTHESIS_SCHEMA = {
             },
             "required": ["High", "Medium", "Low"],
         },
+        "stance_distribution": {
+            "type": "object",
+            "description": "Count of analysts at each stance. Read each analyst's `stance` field; do not infer it.",
+            "properties": {
+                "Bullish": {"type": "number"},
+                "Neutral": {"type": "number"},
+                "Bearish": {"type": "number"},
+            },
+            "required": ["Bullish", "Neutral", "Bearish"],
+        },
         "disagreements": {
             "type": "array",
             "items": {"type": "string"},
@@ -340,11 +387,17 @@ SYNTHESIS_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "strategy": {"type": "string"},
-                    "structure": {"type": "string"},
+                    "structure": {
+                        "type": "string",
+                        "description": "Strikes, expiry, premium, max loss and breakeven, carried from the Options analyst.",
+                    },
                     "when_to_use": {"type": "string"},
-                    "risk_warning": {"type": "string"},
+                    "risk_warning": {
+                        "type": "string",
+                        "description": "Copied from the Options analyst. Never empty.",
+                    },
                 },
-                "required": ["strategy", "structure", "when_to_use"],
+                "required": ["strategy", "structure", "when_to_use", "risk_warning"],
             },
         },
         "catalysts": {
@@ -362,3 +415,4 @@ SYNTHESIS_SCHEMA = {
         "bull_case", "bear_case", "scenarios", "risks", "action",
     ],
 }
+

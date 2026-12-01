@@ -33,4 +33,6 @@ Follow the base contract in `analysts/Base/SKILL.md`. Populate `key_metrics` wit
 - `days_to_cover` (number or null): short-interest days to cover.
 - `cash_runway_months` (number or null): if a going-concern issue exists.
 
-Under `concerns`, use the schema's likely/possible/unlikely phrasing in the text (the sentence-level probability estimate). Populate `hedging_ideas` with 2-3 specific hedges (e.g. "long 10Y puts $2.50 strike, 3-month expiry", "short KWEB ETF as beta hedge").
+Begin each `concerns` item with a probability tag — **Likely** (>50%), **Possible** (15-50%), or **Unlikely but severe** (<15%) — over the next 12 months, then the data point and its impact.
+
+Populate `hedging_ideas` with 2-3 specific hedges: instrument, strike or ratio, expiry, and rough cost. Examples of the right level of detail: "Buy Mar-2027 $150 puts (~8% OTM), ~2.1% of notional", "Short SMH at 0.5x beta-adjusted notional as sector hedge", "Long USD/CNH via CNH futures to offset China revenue exposure". Set `stance` to Bearish when the risk profile argues against holding at any size.

@@ -113,11 +113,12 @@ def load_analyst_names() -> list[str]:
     ]
 
 
-CONTEXT_PROMPT = """You are a research assistant preparing a structured briefing on {ticker}.
+CONTEXT_PROMPT = """You are a research assistant preparing a structured briefing on ticker {ticker}.
 
 Search the web for current data and return a JSON object matching this schema. Populate every field you can with a specific number and cite it in `sources`. Use `null` for fields you cannot confirm — do NOT guess.
 
 Priorities:
+0. FIRST, search for something like "{ticker} stock ticker quote" and confirm which real company this ticker resolves to before researching anything else. Tickers are frequently ambiguous, reused across exchanges, delisted-and-reissued, or confusable with a similarly-spelled/different ticker — do not silently substitute a similar-sounding ticker or company from memory. Populate `company_name` and `exchange` with what you actually confirmed via search. Every other field in this schema must describe THAT confirmed company — if your initial assumption about the company turns out wrong, discard it and re-research under the confirmed identity.
 1. Current price, YTD return, 52-week range (from Yahoo Finance or a similar source).
 2. Market cap, P/E TTM, EPS TTM. Set pe_ttm to null if the company is unprofitable (do not write "N/M" as a string).
 3. Revenue TTM, net income TTM (from the latest 10-Q/10-K).
@@ -156,7 +157,8 @@ CONTEXT:
 
 Response schema (every analyst returns this shape):
 
-- `conviction`: High / Medium / Low with a specific reason.
+- `conviction`: High / Medium / Low — how sure you are.
+- `stance`: Bullish / Neutral / Bearish — which way your role's evidence points. Required; conviction alone does not say direction.
 - `position_pct`: your suggested position size as % of a diversified portfolio (0-100), or null if your role does not set sizing.
 - `key_metrics`: your role's most important quantitative fields (see your SKILL.md for what to include). Use numbers, not prose.
 - `strengths`: 2-5 items. Each is a specific data point (%, price, ratio) + why it matters — one to two sentences.
@@ -202,13 +204,13 @@ Return a JSON object matching the synthesis schema. Key points:
 
 3. **probability_weighted_target** = sum(scenario.prob_pct * scenario.price_target) / 100. Compute it; do not round to a round number.
 
-4. **conviction_distribution**: count the analysts' conviction fields exactly. Numbers must sum to {num_analysts}.
+4. **conviction_distribution** and **stance_distribution**: count the analysts' `conviction` and `stance` fields exactly. Each must sum to {num_analysts}. A High-conviction Bearish analyst is not support for a BUY — read stance, not just conviction.
 
 5. **disagreements**: 0-4 items. Flag material analyst disagreements (e.g. "Value calls SELL, Sentiment calls contrarian ADD"). Empty array if consensus.
 
 6. **risks**: 3-5 items with probability x impact x severity.
 
-7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Empty array if the thesis is a full exit or the Options analyst didn't run.
+7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Put strikes, expiry, premium, max loss, and breakeven in `structure`; copy `risk_warning` verbatim (never empty). Empty array if the thesis is a full exit or the Options analyst didn't run.
 
 8. **catalysts**: short/medium/long-term drivers derived from the analysts' key catalysts.
 
@@ -456,8 +458,10 @@ async def run_analyst(
         return {"error": role_prompt}
 
     if slug == "options":
-        extra = ("\nAdditional field for your role:\n- `options_strategies`: 3-5 concrete vanilla or spread structures. "
-                 "Each has name, structure, premium, when_to_use, risk_warning.\n")
+        extra = ("\nAdditional field for your role:\n- `options_strategies`: 3-5 concrete structures from your menu. "
+                 "Each has name, structure, premium, max_gain, max_loss, breakeven, quote_as_of, "
+                 "when_to_use, risk_warning (never empty). Cover at least one bullish, one range-bound "
+                 "or income, and one hedging structure — you do not see the other analysts' thesis.\n")
     elif slug == "risk":
         extra = "\nAdditional field for your role:\n- `hedging_ideas`: 2-3 specific hedges (instrument or structure).\n"
     else:
@@ -521,6 +525,7 @@ async def synthesize(
         log("[Synthesis] Failed to produce structured synthesis.")
         return {"error": "Synthesis unavailable."}
     log(f"[Synthesis] Done. verdict={synth.get('verdict')} confidence={synth.get('confidence')}")
+
     return synth
 
 
