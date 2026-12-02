@@ -39,3 +39,4 @@ This is only effective when the provider behind `/zo/ask` supports Anthropic-sty
 | `ZO_CLIENT_IDENTITY_TOKEN` | (required) | Auth token, auto-set by Zo |
 | `INVESTMENT_ANALYST_RESULTS_DIR` | `Skills/analysis_results/` | Where JSON reports are saved (preferred name) |
 | `ANALYSIS_RESULTS_DIR` | `Skills/analysis_results/` | Legacy alias, honored if `INVESTMENT_ANALYST_RESULTS_DIR` unset |
+| `SEC_EDGAR_CONTACT` | placeholder `admin@example.com` | Contact address SEC requires in the EDGAR User-Agent. Set it as a Zo secret; never commit it. Only sent in request headers; redacted from output. |

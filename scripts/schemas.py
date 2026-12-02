@@ -1,5 +1,17 @@
 """
-JSON schemas for investment-analyst structured outputs (v2).
+JSON schemas for investment-analyst structured outputs (v3).
+
+v3 (2026-12-01): synthesis.risks carries numeric probability_pct, impact_pct
+(downside to equity value) and impact_basis. analyze.py validates them and
+derives the probability/impact/severity buckets and expected_loss_pct, so v2
+consumers that read the bucket fields keep working.
+
+v3 + filings (2026-12-01, additive, no version bump): a Filings analyst runs
+between context and the other analysts. Its digest is injected as
+context.filings (not part of CONTEXT_SCHEMA, the context model never emits
+it), its perspective lands in perspectives["Filings"] (FILINGS_SCHEMA), the
+deterministic EDGAR pull is saved at top-level `filings_data`, and the gate
+result at synthesis.filings_gate. Files without these keys stay valid.
 
 Design principles:
 - Context is a machine-parseable object, not prose. Every headline number the
@@ -17,7 +29,7 @@ Bumping SCHEMA_VERSION invalidates the alpha-generator mapper's v2 fast-path.
 Coordinate the bump with Skills/alpha-generator/scripts/analysis_mapper.py.
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 CONTEXT_SCHEMA = {
     "type": "object",
@@ -25,6 +37,17 @@ CONTEXT_SCHEMA = {
         "as_of": {
             "type": "string",
             "description": "YYYY-MM-DD date the quote and financials are current as of.",
+        },
+        "company_name": {
+            "type": "string",
+            "description": "Full legal/common name of the company this ticker actually resolved "
+                           "to after a web search (e.g. 'Almonty Industries Inc.', not a guess "
+                           "from memory). Tickers can be ambiguous, reused across exchanges, or "
+                           "confusable with similarly-spelled tickers — verify, don't assume.",
+        },
+        "exchange": {
+            "type": "string",
+            "description": "Primary listing exchange confirmed via the same search, e.g. NASDAQ, NYSE, HKEX, SSE.",
         },
         "price": {
             "type": "number",
@@ -136,7 +159,7 @@ CONTEXT_SCHEMA = {
                            "downstream analysts read to orient themselves.",
         },
     },
-    "required": ["as_of", "narrative", "sources"],
+    "required": ["as_of", "company_name", "exchange", "narrative", "sources"],
 }
 
 
@@ -148,6 +171,12 @@ ANALYST_SCHEMA = {
             "type": "string",
             "enum": ["High", "Medium", "Low"],
             "description": "Overall confidence in your take on this asset.",
+        },
+        "stance": {
+            "type": "string",
+            "enum": ["Bullish", "Neutral", "Bearish"],
+            "description": "Direction of your view on the asset from your role's angle. "
+                           "Conviction says how sure you are; stance says which way.",
         },
         "position_pct": {
             "type": "number",
@@ -203,10 +232,30 @@ ANALYST_SCHEMA = {
                         "description": "Approximate credit received or debit paid, "
                                        "e.g. '~$0.25 credit'.",
                     },
+                    "max_gain": {
+                        "type": "string",
+                        "description": "Per-contract max gain in dollars, or 'Unlimited' / 'Capped at strike - basis + premium'.",
+                    },
+                    "max_loss": {
+                        "type": "string",
+                        "description": "Per-contract max loss in dollars, or the floor for stock-plus-option structures.",
+                    },
+                    "breakeven": {
+                        "type": "string",
+                        "description": "Breakeven price(s) of the underlying at expiry.",
+                    },
+                    "quote_as_of": {
+                        "type": "string",
+                        "description": "Timestamp of the chain quote used, e.g. '2026-12-01 14:35 ET (delayed)'.",
+                    },
                     "when_to_use": {"type": "string"},
-                    "risk_warning": {"type": "string"},
+                    "risk_warning": {
+                        "type": "string",
+                        "description": "Explicit risk caveat: leverage, assignment, IV crush, margin, liquidity. Never empty.",
+                    },
                 },
-                "required": ["name", "structure", "when_to_use"],
+                "required": ["name", "structure", "premium", "max_gain", "max_loss",
+                             "breakeven", "quote_as_of", "when_to_use", "risk_warning"],
             },
         },
         "hedging_ideas": {
@@ -220,7 +269,7 @@ ANALYST_SCHEMA = {
             "items": {"type": "string"},
         },
     },
-    "required": ["conviction", "key_metrics", "strengths", "concerns", "bottom_line"],
+    "required": ["conviction", "stance", "key_metrics", "strengths", "concerns", "bottom_line"],
 }
 
 
@@ -295,6 +344,16 @@ SYNTHESIS_SCHEMA = {
             },
             "required": ["High", "Medium", "Low"],
         },
+        "stance_distribution": {
+            "type": "object",
+            "description": "Count of analysts at each stance. Read each analyst's `stance` field; do not infer it.",
+            "properties": {
+                "Bullish": {"type": "number"},
+                "Neutral": {"type": "number"},
+                "Bearish": {"type": "number"},
+            },
+            "required": ["Bullish", "Neutral", "Bearish"],
+        },
         "disagreements": {
             "type": "array",
             "items": {"type": "string"},
@@ -304,15 +363,32 @@ SYNTHESIS_SCHEMA = {
             "type": "array",
             "minItems": 2,
             "maxItems": 5,
+            "description": "Numeric risk matrix. Do NOT emit Low/Medium/High buckets or "
+                           "expected loss; analyze.py derives those from the numbers.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "risk": {"type": "string"},
-                    "probability": {"type": "string", "enum": ["Low", "Medium", "High"]},
-                    "impact": {"type": "string", "enum": ["Low", "Medium", "High"]},
-                    "severity": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                    "risk": {
+                        "type": "string",
+                        "description": "Short name of the risk, e.g. 'Equity dilution to fund 2027 capex'.",
+                    },
+                    "probability_pct": {
+                        "type": "number",
+                        "description": "Probability the risk materializes within the time horizon, 0-100.",
+                    },
+                    "impact_pct": {
+                        "type": "number",
+                        "description": "Estimated move in equity value if it materializes, as a NEGATIVE "
+                                       "percent, e.g. -18 for an 18% drawdown. Range -100 to -1.",
+                    },
+                    "impact_basis": {
+                        "type": "string",
+                        "description": "The arithmetic behind impact_pct, with numbers: e.g. '~12% share "
+                                       "issuance + 6% overhang discount' or '-$150M EBITDA x 12x EV/EBITDA "
+                                       "= -$1.8B on $10B EV'. Never empty, never qualitative only.",
+                    },
                 },
-                "required": ["risk", "probability", "impact", "severity"],
+                "required": ["risk", "probability_pct", "impact_pct", "impact_basis"],
             },
         },
         "action": {
@@ -340,11 +416,17 @@ SYNTHESIS_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "strategy": {"type": "string"},
-                    "structure": {"type": "string"},
+                    "structure": {
+                        "type": "string",
+                        "description": "Strikes, expiry, premium, max loss and breakeven, carried from the Options analyst.",
+                    },
                     "when_to_use": {"type": "string"},
-                    "risk_warning": {"type": "string"},
+                    "risk_warning": {
+                        "type": "string",
+                        "description": "Copied from the Options analyst. Never empty.",
+                    },
                 },
-                "required": ["strategy", "structure", "when_to_use"],
+                "required": ["strategy", "structure", "when_to_use", "risk_warning"],
             },
         },
         "catalysts": {
@@ -362,3 +444,86 @@ SYNTHESIS_SCHEMA = {
         "bull_case", "bear_case", "scenarios", "risks", "action",
     ],
 }
+
+
+# Thresholds for the buckets analyze.py derives from the numeric risk fields.
+# Probability matches alpha-generator's _pct_to_bucket so both sides agree.
+RISK_PROBABILITY_BUCKETS = ((40, "High"), (20, "Medium"), (0, "Low"))
+# Absolute impact_pct (drawdown to equity value).
+RISK_IMPACT_BUCKETS = ((25, "High"), (10, "Medium"), (0, "Low"))
+# Absolute expected_loss_pct = probability_pct * |impact_pct| / 100.
+RISK_SEVERITY_BUCKETS = ((8, "High"), (3, "Medium"), (0, "Low"))
+
+
+# --- Filings analyst (runs before the other analysts) ---
+FILINGS_RED_FLAG_CATEGORIES = [
+    "going_concern", "controls_material_weakness", "restatement_non_reliance",
+    "auditor_change", "late_filing", "covenant_or_default", "dilution_financing",
+    "off_balance_sheet", "accounting_policy_change", "revenue_quality",
+    "related_party", "customer_concentration", "litigation_regulatory",
+    "new_risk_factor", "governance_compensation", "other",
+]
+FILINGS_RED_FLAG_SEVERITIES = ["Critical", "High", "Medium", "Low"]
+
+FILINGS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{k: ANALYST_SCHEMA["properties"][k] for k in (
+            "conviction", "stance", "key_metrics", "strengths", "concerns",
+            "bottom_line", "sources")},
+        "filing_summary": {
+            "type": "string",
+            "description": "3-5 sentences the other analysts will read: what the latest "
+                           "filings say that news coverage does not. Numbers, not adjectives.",
+        },
+        "red_flags": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Issues found in the filings, worst first. Empty array if none. "
+                           "Every item must cite the filing it came from.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "string", "description": "Short name of the issue."},
+                    "category": {"type": "string", "enum": FILINGS_RED_FLAG_CATEGORIES},
+                    "severity": {"type": "string", "enum": FILINGS_RED_FLAG_SEVERITIES},
+                    "form": {"type": "string", "description": "e.g. 10-K, 10-Q, 8-K, S-3, DEF 14A."},
+                    "filing_date": {"type": "string", "description": "YYYY-MM-DD."},
+                    "url": {"type": "string", "description": "sec.gov URL of the filing."},
+                    "detail": {
+                        "type": "string",
+                        "description": "What the filing says, with the figure or quoted phrase, "
+                                       "and why it matters to equity value.",
+                    },
+                },
+                "required": ["flag", "category", "severity", "form", "filing_date", "url", "detail"],
+            },
+        },
+        "upcoming_filing_catalysts": {
+            "type": "array",
+            "description": "Dated events disclosed in filings: lockup expiries, convert "
+                           "maturities or conversion windows, debt maturities, covenant tests, "
+                           "10-Q/10-K due dates, shareholder votes, litigation dates.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "YYYY-MM-DD or YYYY-MM."},
+                    "event": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": ["date", "event"],
+            },
+        },
+    },
+    "required": ["conviction", "stance", "key_metrics", "strengths", "concerns",
+                 "bottom_line", "filing_summary", "red_flags"],
+}
+
+# Gate applied in code after synthesis. "block" comes only from facts the code
+# verified in EDGAR (8-K items 1.03/4.02/3.01, late-filing notices, going-concern
+# doubt stated without hedging). "caution" also comes from those sources or from
+# a validated Critical red flag from the Filings analyst. The model alone can
+# never trigger "block".
+FILINGS_GATE_POSITION_CAP_PCT = {"block": 1.0, "caution": 3.0}
+FILINGS_GATE_VERDICT_CAP = {"block": "HOLD", "caution": "BUY"}
+VERDICT_ORDER = ["STRONG SELL", "SELL", "HOLD", "BUY", "STRONG BUY"]

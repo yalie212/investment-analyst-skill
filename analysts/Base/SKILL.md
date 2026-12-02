@@ -12,10 +12,11 @@ A structured `context` object (see `Skills/investment-analyst/scripts/schemas.py
 - `recent_events[]`: catalysts in the last ~90 days.
 - `analyst_consensus`: sell-side price targets and rating.
 - `shared_research`: research prefetched ONCE for every analyst — `news_summary`, `analyst_activity` (recent revisions), `industry_context`, `bull_points[]`, `bear_points[]`.
+- `filings`: the SEC-filings digest from the Filings analyst, who runs before you. `metrics` (TTM FCF and margin, SBC % of revenue, YoY share change, net debt, interest coverage, DSO, accruals ratio) are computed from XBRL; `debt_maturities` comes from the 10-K; `red_flags[]` cite sec.gov filings; `upcoming[]` lists filing-disclosed dated events; `gate` shows whether code will cap the verdict. `available: false` means the company has no SEC filings.
 - `sources[]`: URLs backing the numbers.
 - `narrative`: a 4-6 sentence plain-English summary.
 
-**Do not re-fetch any of this.** The news flow, sell-side revisions, and industry backdrop in `shared_research` were paid for once so you don't each repeat them. Reason from them. Web-research budget is reserved only for data your role uniquely needs and that is NOT already in context.
+**Do not re-fetch any of this.** The news flow, sell-side revisions, and industry backdrop in `shared_research`, and the filing data in `filings`, were paid for once so you don't each repeat them. Filing numbers outrank web figures when they disagree. Reason from them. Web-research budget is reserved only for data your role uniquely needs and that is NOT already in context.
 
 ## What you return
 
@@ -24,6 +25,7 @@ A JSON object matching `ANALYST_SCHEMA`. The caller enforces the shape via `outp
 ```json
 {
   "conviction": "High | Medium | Low",
+  "stance": "Bullish | Neutral | Bearish",
   "position_pct": 0-100 or null,
   "key_metrics": {
     "role_specific_field_1": ...,
@@ -36,8 +38,10 @@ A JSON object matching `ANALYST_SCHEMA`. The caller enforces the shape via `outp
 ```
 
 Role-specific extras (optional):
-- **Options** analyst: also include `options_strategies[]` with 3-5 concrete vanilla or spread structures.
+- **Options** analyst: also include `options_strategies[]` with 3-5 concrete vanilla or spread structures, each with premium, max gain, max loss, breakeven, quote timestamp, and a non-empty risk warning.
 - **Risk** analyst: also include `hedging_ideas[]` with 2-3 specific hedges.
+
+`conviction` is how sure you are; `stance` is which way your evidence points. Both are required — a High-conviction Bearish read and a High-conviction Bullish read must be distinguishable.
 
 ## Content standards
 
@@ -50,7 +54,7 @@ Role-specific extras (optional):
 ## Tools available
 
 - `web_search` with `topic="news"` — for catalyst headlines within your window.
-- `web_research` with `category="financial report"` — for 10-Q/10-K, earnings, filings.
+- `web_research` with `category="financial report"` — for earnings detail that `filings` does not cover. Don't re-read 10-K/10-Q content the Filings analyst already summarized.
 - `x_search` — for sentiment/positioning chatter.
 - `read_webpage` — for chain data, presentations, transcripts.
 
