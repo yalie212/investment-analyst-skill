@@ -39,6 +39,7 @@ import re
 from pathlib import Path
 
 import edgar
+from synthesis_contract import coerce_synthesis, contract_errors
 from schemas import (
     SCHEMA_VERSION,
     CONTEXT_SCHEMA,
@@ -246,6 +247,21 @@ Return a JSON object matching the synthesis schema. Key points:
 7. **options_overlay**: pick 1-2 concrete strategies from the Options analyst's `options_strategies` field that match your final verdict. Put strikes, expiry, premium, max loss, and breakeven in `structure`; copy `risk_warning` verbatim (never empty). Empty array if the thesis is a full exit or the Options analyst didn't run.
 
 8. **catalysts**: short/medium/long-term drivers derived from the analysts' key catalysts, including dated events in `context.filings.upcoming` (lockups, convert maturities, debt maturities).
+
+REQUIRED SHAPE. Use exactly these top-level keys and nesting; no other names (not `summary`, `conviction`, `entry`, `killer`, `sizing` at the top level):
+```
+{{"verdict": "HOLD", "confidence": "Medium", "one_line_summary": "2-3 sentences: thesis, the numbers behind it, and the sizing call.",
+  "bull_case": ["...", "..."], "bear_case": ["...", "..."],
+  "scenarios": {{"base": {{"probability_pct": 45, "price_target": 0.0, "thesis": "..."}}, "bear": {{...}}, "bull": {{...}}, "killer": {{...}}}},
+  "probability_weighted_target": 0.0,
+  "conviction_distribution": {{"High": 0, "Medium": 0, "Low": 0}}, "stance_distribution": {{"Bullish": 0, "Neutral": 0, "Bearish": 0}},
+  "disagreements": ["..."],
+  "risks": [{{"risk": "...", "probability_pct": 30, "impact_pct": -20, "impact_basis": "..."}}],
+  "action": {{"position_size_pct": 2.0, "entry": "...", "stop_loss": "...", "time_horizon": "...", "key_metric_to_watch": "..."}},
+  "options_overlay": [{{"strategy": "...", "structure": "...", "when_to_use": "...", "risk_warning": "..."}}],
+  "catalysts": {{"short_term": "one string; dated items separated by '; '", "medium_term": "...", "long_term": "..."}}}}
+```
+The killer scenario lives inside `scenarios`, and sizing, entry and stop live inside `action`. Each catalyst value is a single string, not a list.
 
 Be numerate. Every price target and probability is a number, not a string."""
 
@@ -631,37 +647,64 @@ async def synthesize(
     if synth is None:
         log("[Synthesis] Failed to produce structured synthesis.")
         return {"error": "Synthesis unavailable."}
+    raw_keys = sorted(synth.keys())
+    synth, coerced = coerce_synthesis(synth)
     log(f"[Synthesis] Done. verdict={synth.get('verdict')} confidence={synth.get('confidence')}")
+    if coerced:
+        log(f"[Contract] Coerced off-schema synthesis: {'; '.join(coerced)}")
 
-    risks, errors = validate_risks(synth)
+    risks, risk_errors = validate_risks(synth)
+    shape_errors = contract_errors(synth)
+    attempts, retry_used = 1, False
+    errors = risk_errors + shape_errors
     if errors:
-        log(f"[Validate] Risk matrix failed {len(errors)} check(s); retrying synthesis once:")
+        log(f"[Validate] Synthesis failed {len(errors)} check(s); retrying synthesis once:")
         for e in errors:
             log(f"  - {e}")
         retry_payload = dict(payload)
         retry_payload["input"] = (
             payload["input"]
             + "\n\nYOUR PREVIOUS ANSWER FAILED VALIDATION. Fix these problems and return the "
-              "full synthesis again:\n- " + "\n- ".join(errors)
+              "full synthesis again, using exactly the key names in the REQUIRED SHAPE above:\n- "
+            + "\n- ".join(errors)
         )
+        attempts = 2
         retry = _extract_structured(
             await call_api(session, retry_payload, timeout=SYNTHESIS_TIMEOUT)
         )
         if retry is not None:
-            retry_risks, retry_errors = validate_risks(retry)
-            if len(retry_errors) < len(errors) or len(retry_risks) > len(risks):
-                synth, risks, errors = retry, retry_risks, retry_errors
+            retry_raw_keys = sorted(retry.keys())
+            retry, retry_coerced = coerce_synthesis(retry)
+            retry_risks, retry_risk_errors = validate_risks(retry)
+            retry_shape_errors = contract_errors(retry)
+            retry_total = len(retry_risk_errors) + len(retry_shape_errors)
+            # Never trade a complete shape for cleaner risks: the retry must not
+            # lose required fields, and must improve on the total error count.
+            if len(retry_shape_errors) <= len(shape_errors) and (
+                    retry_total < len(errors) or len(retry_risks) > len(risks)):
+                synth, risks, risk_errors, shape_errors = (
+                    retry, retry_risks, retry_risk_errors, retry_shape_errors)
+                raw_keys, coerced, retry_used = retry_raw_keys, retry_coerced, True
                 log(f"[Validate] Retry used. verdict={synth.get('verdict')}")
+            else:
+                log("[Validate] Retry was not better; keeping the first synthesis.")
         else:
             log("[Validate] Retry call failed; keeping the first synthesis.")
 
     synth["risks"] = risks
-    if errors:
-        synth["_validation"] = {"risks_errors": errors}
-        log(f"[Validate] WARN: {len(errors)} risk error(s) remain after retry; "
-            f"invalid items dropped, {len(risks)} kept. See synthesis._validation.")
+    if risk_errors or shape_errors:
+        synth["_validation"] = {"risks_errors": risk_errors, "contract_errors": shape_errors}
+        log(f"[Validate] WARN: {len(risk_errors)} risk error(s) and {len(shape_errors)} shape "
+            f"error(s) remain after retry; {len(risks)} risks kept. See synthesis._validation.")
     else:
-        log(f"[Validate] Risk matrix OK ({len(risks)} risks).")
+        log(f"[Validate] Synthesis OK ({len(risks)} risks, all required fields present).")
+    synth["_run"] = {
+        "model": model,
+        "attempts": attempts,
+        "retry_used": retry_used,
+        "raw_keys": raw_keys,
+        "coerced": coerced,
+    }
     return synth
 
 
